@@ -58,3 +58,19 @@ func TestVerifyManifestProjectLockfileRejectsCheckoutDrift(t *testing.T) {
 	if err := verifyManifestProjectLockfile(valid, s); err == nil { t.Fatal("expected upstream revision drift rejection") }
 	if err := verifyManifestProjectLockfile(sourceLockfile{}, s); err == nil { t.Fatal("expected missing manifest project rejection") }
 }
+func TestValidateManifestFileGraphRequiresEveryIncludedFile(t *testing.T) {
+	files := []manifestFileSnapshot{
+		{Path: "default.xml", Content: `<manifest><include name="snippets/lineage.xml"/></manifest>`},
+		{Path: "snippets/lineage.xml", Content: `<manifest></manifest>`},
+	}
+	if err := validateManifestFileGraph("default.xml", files); err != nil { t.Fatalf("valid manifest graph rejected: %v", err) }
+	if err := validateManifestFileGraph("default.xml", files[:1]); err == nil { t.Fatal("expected missing included file rejection") }
+}
+
+func TestValidateManifestFileGraphRejectsCycles(t *testing.T) {
+	files := []manifestFileSnapshot{
+		{Path: "default.xml", Content: `<manifest><include name="snippets/lineage.xml"/></manifest>`},
+		{Path: "snippets/lineage.xml", Content: `<manifest><include name="default.xml"/></manifest>`},
+	}
+	if err := validateManifestFileGraph("default.xml", files); err == nil { t.Fatal("expected include cycle rejection") }
+}
