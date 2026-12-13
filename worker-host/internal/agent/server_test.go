@@ -5,7 +5,9 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -85,4 +87,19 @@ func TestReconcileRecoveredInstancesRemovesStaleRecords(t *testing.T){
 	if len(restarted.instances)!=1{t.Fatal("expected persisted instance to be loaded before recovery reconciliation")}
 	if err:=restarted.ReconcileRecoveredInstances();err!=nil{t.Fatal(err)}
 	if len(restarted.instances)!=0||len(restarted.requests)!=0{t.Fatal("recovery reconciliation retained a stopped instance")}
+}
+
+func TestHostCanonicalSnapshotMatchesPlatformSerialization(t *testing.T) {
+	value := map[string]any{
+		"manifest": map[string]any{"content": "<manifest/>"},
+		"configuration": map[string]any{"name": "café"},
+	}
+	canonical, err := canonicalJSON(value)
+	if err != nil { t.Fatal(err) }
+	want := `{"configuration":{"name":"café"},"manifest":{"content":"<manifest/>"}}`
+	if string(canonical) != want { t.Fatalf("canonical snapshot mismatch:\n got %s\nwant %s", canonical, want) }
+	sum := sha256.Sum256(canonical)
+	if got := hex.EncodeToString(sum[:]); got != "05882b44cbcc2aaaaac118d49bbca82e7c3c1d08b400e971b2f4e35dbc0002a8" {
+		t.Fatalf("platform snapshot digest mismatch: %s", got)
+	}
 }
