@@ -86,7 +86,18 @@ async function readManifestTree(root: string, manifestPath: string, seen: Set<st
   if (doc.submanifest !== undefined) throw new Error("External submanifests are not supported by the immutable resolver");
 }
 
-export function resolveImmutableRevision(revision: string, refs: Map<string, string>): string {\n  if (shaPattern.test(revision)) return revision.toLowerCase();\n  const candidates = revision.startsWith("refs/heads/") || revision.startsWith("refs/tags/") ? [revision] :\n    ["refs/heads/" + revision, "refs/tags/" + revision];\n  for (const candidate of candidates) {\n    const sha = refs.get(candidate + "^{}") ?? refs.get(candidate);\n    if (sha) return sha;\n  }\n  throw new Error("Manifest revision could not be resolved: " + revision);\n}\n\nasync function resolveRemoteRefs(repositoryUrl: string, revisions: string[]): Promise<Map<string, string>> {
+export function resolveImmutableRevision(revision: string, refs: Map<string, string>): string {
+  if (shaPattern.test(revision)) return revision.toLowerCase();
+  const candidates = revision.startsWith("refs/heads/") || revision.startsWith("refs/tags/") ? [revision] :
+    ["refs/heads/" + revision, "refs/tags/" + revision];
+  for (const candidate of candidates) {
+    const sha = refs.get(candidate + "^{}") ?? refs.get(candidate);
+    if (sha) return sha;
+  }
+  throw new Error("Manifest revision could not be resolved: " + revision);
+}
+
+async function resolveRemoteRefs(repositoryUrl: string, revisions: string[]): Promise<Map<string, string>> {
   const queries = new Set<string>();
   for (const revision of revisions) {
     if (shaPattern.test(revision)) continue;
