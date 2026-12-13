@@ -120,7 +120,7 @@ async function resolveRemoteRefs(repositoryUrl: string, revisions: string[]): Pr
   for (const line of stdout.split("\n")) {
     if (!line) continue;
     const [sha, ref] = line.trim().split(/\s+/);
-    if (shaPattern.test(sha ?? "") && ref) result.set(ref, sha.toLowerCase());
+    if (typeof sha === "string" && shaPattern.test(sha) && ref) result.set(ref, sha.toLowerCase());
   }
   return result;
 }
