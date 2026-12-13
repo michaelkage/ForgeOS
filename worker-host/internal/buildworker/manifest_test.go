@@ -74,3 +74,22 @@ func TestValidateManifestFileGraphRejectsCycles(t *testing.T) {
 	}
 	if err := validateManifestFileGraph("default.xml", files); err == nil { t.Fatal("expected include cycle rejection") }
 }
+func TestVerifyManifestProjectLockfileRejectsUnexpectedProjects(t *testing.T) {
+	s := Snapshot{}
+	s.ManifestProjects = []manifestProjectLock{{Path: "frameworks/base", Name: "LineageOS/android_frameworks_base", RepositoryURL: "https://github.com/LineageOS/android_frameworks_base", Revision: "cccccccccccccccccccccccccccccccccccccccc"}}
+	lock := sourceLockfile{SchemaVersion: 1, Projects: []lockedProject{
+		{Path: "frameworks/base", Name: "LineageOS/android_frameworks_base", Revision: s.ManifestProjects[0].Revision},
+		{Path: "vendor/unexpected", Name: "attacker/unexpected", Revision: "dddddddddddddddddddddddddddddddddddddddd"},
+	}}
+	if err := verifyManifestProjectLockfile(lock, s); err == nil { t.Fatal("expected unexpected project rejection") }
+}
+
+func TestVerifyManifestProjectLockfileRejectsDuplicatePaths(t *testing.T) {
+	s := Snapshot{}
+	s.ManifestProjects = []manifestProjectLock{{Path: "frameworks/base", Name: "LineageOS/android_frameworks_base", RepositoryURL: "https://github.com/LineageOS/android_frameworks_base", Revision: "cccccccccccccccccccccccccccccccccccccccc"}}
+	lock := sourceLockfile{SchemaVersion: 1, Projects: []lockedProject{
+		{Path: "frameworks/base", Name: "LineageOS/android_frameworks_base", Revision: s.ManifestProjects[0].Revision},
+		{Path: "frameworks/base", Name: "LineageOS/android_frameworks_base", Revision: s.ManifestProjects[0].Revision},
+	}}
+	if err := verifyManifestProjectLockfile(lock, s); err == nil { t.Fatal("expected duplicate project path rejection") }
+}
