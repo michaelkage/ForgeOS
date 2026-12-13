@@ -154,10 +154,8 @@ export async function registerBuildRoutes(app: FastifyInstance): Promise<void> {
       let manifestProjects: Awaited<ReturnType<typeof resolveManifestProjects>>;
       let manifestFiles: Awaited<ReturnType<typeof readManifestFiles>>;
       try {
-        [manifestProjects, manifestFiles] = await Promise.all([
-          resolveManifestProjects(config.MANIFEST_ROOT, row.manifest_path),
-          readManifestFiles(config.MANIFEST_ROOT, row.manifest_path)
-        ]);
+        manifestFiles = await readManifestFiles(config.MANIFEST_ROOT, row.manifest_path);
+        manifestProjects = await resolveManifestProjects(config.MANIFEST_ROOT, row.manifest_path, undefined, manifestFiles);
       } catch (error) {
         request.log.warn({ err: error }, "Unable to resolve every Android manifest project to an immutable commit");
         return reply.code(422).send({ error: "manifest_upstream_resolution_failed", message: "One or more upstream manifest projects could not be resolved to immutable commits" });
