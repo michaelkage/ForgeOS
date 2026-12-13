@@ -6,7 +6,9 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"crypto/sha256"
 	"testing"
 	"time"
 )
@@ -46,4 +48,19 @@ func TestVerifyEnvelopeRejectsExpiredAndNonHTTPSPayloads(t *testing.T){
 	if _,err:=VerifyEnvelope(signedEnvelope(t,priv,expired),pub,now);err==nil{t.Fatal("expected expired bootstrap rejection")}
 	invalid:=validPayload(now);invalid.APIBaseURL="http://forgeos.example"
 	if _,err:=VerifyEnvelope(signedEnvelope(t,priv,invalid),pub,now);err==nil{t.Fatal("expected non-HTTPS endpoint rejection")}
+}
+
+func TestCanonicalSnapshotMatchesPlatformJSONSerialization(t *testing.T) {
+	raw := json.RawMessage(`{"manifest":{"content":"<manifest/>"},"configuration":{"name":"café"}}`)
+	canonical, err := canonicalRaw(raw)
+	if err != nil { t.Fatal(err) }
+	want := `{"configuration":{"name":"café"},"manifest":{"content":"<manifest/>"}}`
+	if string(canonical) != want { t.Fatalf("canonical snapshot mismatch:\n got %s\nwant %s", canonical, want) }
+	sum := sha256.Sum256(canonical)
+	if got := hex.EncodeToString(sum[:]); got != "05882b44cbcc2aaaaac118d49bbca82e7c3c1d08b400e971b2f4e35dbc0002a8" {
+		t.Fatalf("platform snapshot digest mismatch: %s", got)
+	}
+	if !snapshotDigestRE.MatchString(hex.EncodeToString(sum[:])) || snapshotDigestRE.MatchString("sha256:"+hex.EncodeToString(sum[:])) {
+		t.Fatal("snapshot digest must use the platform's bare 64-character hex representation")
+	}
 }
