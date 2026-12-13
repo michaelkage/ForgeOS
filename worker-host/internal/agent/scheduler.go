@@ -48,7 +48,7 @@ type claimedJob struct {
 }
 
 type claimedJobResponse struct { Job *claimedJob `json:"job"` }
-type issuedCredential struct { Credential string `json:"credential"`; JobID string `json:"jobId"`; Attempt int `json:"attempt"`; ExpiresAt time.Time `json:"expiresAt"` }
+type issuedCredential struct { Credential string `json:"credential"`; JobID string `json:"jobId"`; Attempt int `json:"attempt"`; SnapshotSHA256 string `json:"snapshotSha256"`; ExpiresAt time.Time `json:"expiresAt"` }
 type schedulerJobStatus struct { ID string `json:"id"`; Status string `json:"status"`; Attempts int `json:"attempts"`; WorkerID string `json:"workerId"`; LeaseExpiresAt *time.Time `json:"leaseExpiresAt"` }
 type schedulerStatusResponse struct { Job schedulerJobStatus `json:"job"` }
 
@@ -135,7 +135,7 @@ func (s *Scheduler) runJob(ctx context.Context,job claimedJob){
 		if heartbeatErr!=nil{fail("worker_lease_lost","The platform lease could not be renewed before guest bootstrap.");return}
 		fail("guest_credential_issue_failed","The one-time guest bootstrap credential could not be issued.");return
 	}
-	if credential.JobID!=job.ID||credential.Attempt!=job.Attempts||!bootstrapCredentialPattern.MatchString(credential.Credential)||!credential.ExpiresAt.After(time.Now()){
+	if credential.JobID!=job.ID||credential.Attempt!=job.Attempts||credential.SnapshotSHA256!=job.SnapshotSHA256||!bootstrapCredentialPattern.MatchString(credential.Credential)||!credential.ExpiresAt.After(time.Now()){
 		_ = stopAndReadHeartbeat();s.terminateUntilStopped(instance.InstanceID);fail("guest_credential_invalid","The platform returned an invalid guest bootstrap credential.");return
 	}
 	if err:=s.server.BootstrapLocal(instance.InstanceID,credential.Credential);err!=nil{
