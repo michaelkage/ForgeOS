@@ -56,7 +56,7 @@ func Run(ctx context.Context,cfg Config)error{
 	if err!=nil{return fmt.Errorf("capture immutable Android source revisions: %w",err)}
 	if err:=verifyManifestProjectLockfile(lockfile,s,externalSources);err!=nil{return err}
 	lockfileBytes,err:=json.Marshal(lockfile);if err!=nil{return err}
-	target:="lineage_"+s.Device.Codename+"-userdebug"
+	target:=buildLunchTarget(s.Configuration.ROMBase,s.Device.Codename)
 	script:="set -euo pipefail; source build/envsetup.sh; lunch \"$1\"; mka bacon"
 	if err:=run(ctx,workspace,ctxDeadlineBudget(ctx),"/bin/bash","-lc",script,"forgeos-build-worker",target);err!=nil{return fmt.Errorf("Android ROM build: %w",err)}
 	finalLockfile,err:=captureSourceLockfile(ctx,workspace,s,externalSources)
@@ -73,6 +73,13 @@ func Run(ctx context.Context,cfg Config)error{
 	if err:=verifyFlashableZIP(candidates[0]);err!=nil{return err}
 	if err:=copyFile(candidates[0],artifact);err!=nil{return err}
 	return verifyFlashableZIP(artifact)
+}
+
+
+func buildLunchTarget(romBase,codename string)string{
+	prefix:=""
+	switch romBase{case "lineage":prefix="lineage";case "crdroid":prefix=" aosp_crdroid"}
+	return strings.TrimSpace(prefix)+"_"+codename+"-userdebug"
 }
 
 func captureSourceLockfile(ctx context.Context,workspace string,s Snapshot,external []pinnedSource)(sourceLockfile,error){
