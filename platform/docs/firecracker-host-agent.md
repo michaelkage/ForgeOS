@@ -2,7 +2,7 @@
 
 ## Status
 
-This change adds the platform-side client for a privileged Firecracker host agent and the guest-side verifier for a signed, single-job bootstrap envelope. It does **not** install Firecracker, implement the privileged host daemon, create Linux TAP/cgroup/jailer resources, build the guest image, or enable Android builds. The adapter intentionally fails closed until a host agent implementing this protocol is deployed and its Ed25519 public key is pinned.
+This implementation includes the privileged Linux host daemon, Firecracker/jailer runtime, built-in build-job scheduler, guest vsock bootstrap verifier, and platform credential redemption path. It does not install or deploy host prerequisites, build/sign the production guest image, or prove that KVM, cgroup v2, nftables, LUKS, jailer, vsock, and teardown behave correctly on the target production kernel. A privileged-host integration run and independent security review remain required.
 
 ## Host-agent transport
 
@@ -42,7 +42,7 @@ Request JSON: requestId and reason.
 
 Response JSON: provider, instanceId, accepted=true, requestId, signature. The signature covers the other four fields. This is an acknowledgement only; the platform still performs a separate signed inspect and requires state `stopped` before treating teardown as confirmed.
 
-## Host-agent implementation requirements
+## Host-agent enforcement implemented in code
 
 The privileged host agent is a separate trust boundary and must:
 1. Authenticate the platform service credential and authorize only the worker lifecycle API.
@@ -60,7 +60,7 @@ The host agent must not sign a requested profile merely because it was requested
 
 ## Guest bootstrap
 
-The guest init process receives one bounded envelope over the authenticated vsock bootstrap channel and calls `verifyGuestBootstrap` before starting any worker activity. The verifier checks the pinned host signature, job/attempt/architecture/image binding, HTTPS API endpoint, credential bounds, nonce shape, and a short validity window. The vsock framing, credential redemption endpoint, guest init integration, and Android build execution remain separate implementation tasks.
+The guest init process receives one bounded envelope over the authenticated vsock bootstrap channel and verifies the pinned host signature, job/attempt/architecture/image binding, HTTPS API endpoint, credential bounds, nonce shape, and validity window before redemption. It then redeems the one-time credential, verifies the platform's canonical snapshot digest, mounts the encrypted workspace, starts lease heartbeats, and executes only the root-owned worker binary baked into the approved guest image.
 
 ## Operational gates
 
@@ -68,8 +68,9 @@ The guest init process receives one bounded envelope over the authenticated vsoc
 - Deploy and independently review the host agent before registering it as an eligible provider.
 - Add host integration tests on the target Linux kernel covering cgroup enforcement, TAP/firewall policy, metadata blocking, disk encryption/quota, kill/restart recovery, and confirmed teardown.
 - Add a signed guest image build pipeline and verify the image digest before provisioning.
-- Add one-time bootstrap credential redemption and revocation in the control plane.
-- Implement a separate signing service backed by KMS/HSM; never expose release signing keys to the guest VM.
+- Build, sign, and verify the immutable guest image containing the worker binary and pinned guest public key.
+- Deploy the host daemon on a dedicated Linux host and complete privileged integration tests for KVM, cgroup enforcement, firewall policy, metadata blocking, encrypted storage, crash recovery, and independently confirmed teardown.
+- Complete the separate release-signing service backed by KMS/HSM; never expose release signing keys to the guest VM.
 
 
 ## One-time guest credential lifecycle
@@ -80,7 +81,7 @@ The guest init process receives one bounded envelope over the authenticated vsoc
 
 The credential table has no plaintext credential column. The issue endpoint remains unavailable unless build workers are explicitly enabled. This API does not provision a VM or enable Android builds.
 
-The host agent must issue only after obtaining a valid platform lease and deliver the credential exclusively over the authenticated vsock bootstrap envelope. The guest must verify the signed envelope before redemption and never write credentials to disk or logs. The missing scheduler still must own claim → issue → provision → bootstrap → monitor → terminate → signed stopped-state confirmation.
+The built-in scheduler claims a leased job, renews the lease while the VM is being prepared, requests the one-time credential only after the guest is ready, and delivers it exclusively over the authenticated vsock envelope. The guest verifies the signed envelope before redemption and does not write credentials to disk or logs. The scheduler then monitors lease/job state and requires independently confirmed teardown after terminal state, lease loss, cancellation, or guest failure.
 
 
 ## Linux host daemon and guest runtime
