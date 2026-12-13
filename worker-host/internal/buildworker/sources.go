@@ -141,15 +141,12 @@ func digestSourceTree(root string) ([32]byte, error) {
 		if !entry.IsDir() && !info.Mode().IsRegular() {
 			return fmt.Errorf("source tree contains a non-regular file at %s", rel)
 		}
-		if _, err := fmt.Fprintf(h, "%s\\x00%o\\x00", filepath.ToSlash(rel), info.Mode().Perm()); err != nil {
-			return err
-		}
+		name := filepath.ToSlash(rel)
 		if entry.IsDir() {
-			_, err = h.Write([]byte("directory\\x00"))
+			_, err = fmt.Fprintf(h, "D%d:%s:%o;", len(name), name, info.Mode().Perm())
 			return err
 		}
-		_, err = h.Write([]byte("file\\x00"))
-		if err != nil {
+		if _, err := fmt.Fprintf(h, "F%d:%s:%o:%d:", len(name), name, info.Mode().Perm(), info.Size()); err != nil {
 			return err
 		}
 		file, err := os.Open(current)
