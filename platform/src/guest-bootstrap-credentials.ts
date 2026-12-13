@@ -54,8 +54,8 @@ export async function registerGuestBootstrapRoutes(app: FastifyInstance): Promis
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
-      const leased = await client.query<{ attempts: number }>(
-        `SELECT attempts FROM forgeos_build_jobs
+      const leased = await client.query<{ attempts: number; snapshot_sha256: string }>(
+        `SELECT attempts,snapshot_sha256 FROM forgeos_build_jobs
          WHERE id=$1 AND status='leased' AND worker_id=$2 AND lease_token=$3
            AND lease_expires_at > now()
          FOR UPDATE`,
@@ -90,6 +90,7 @@ export async function registerGuestBootstrapRoutes(app: FastifyInstance): Promis
         credential: generated.credential,
         jobId,
         attempt,
+        snapshotSha256: leased.rows[0]!.snapshot_sha256,
         expiresAt: inserted.rows[0]!.expires_at
       });
     } catch (error) {
