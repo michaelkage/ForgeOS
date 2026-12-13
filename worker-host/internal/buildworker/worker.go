@@ -52,6 +52,7 @@ func Run(ctx context.Context,cfg Config)error{
 	if err:=checkoutExternalSources(ctx,workspace,s,externalSources);err!=nil{return fmt.Errorf("stage pinned device, kernel, and vendor sources: %w",err)}
 	lockfile,err:=captureSourceLockfile(ctx,workspace,s,externalSources)
 	if err!=nil{return fmt.Errorf("capture immutable Android source revisions: %w",err)}
+	if err:=verifyManifestProjectLockfile(lockfile,s);err!=nil{return err}
 	lockfileBytes,err:=json.Marshal(lockfile);if err!=nil{return err}
 	target:="lineage_"+s.Device.Codename+"-userdebug"
 	script:="set -euo pipefail; source build/envsetup.sh; lunch \"$1\"; mka bacon"
@@ -108,6 +109,19 @@ func captureSourceLockfile(ctx context.Context,workspace string,s Snapshot,exter
 	sort.Slice(out.Projects,func(i,j int)bool{return out.Projects[i].Path<out.Projects[j].Path})
 	if len(out.Projects)==0{return out,errors.New("repo sync produced an empty source lockfile")}
 	return out,nil
+}
+
+func verifyManifestProjectLockfile(lockfile sourceLockfile,s Snapshot)error{
+	checkedOut:=make(map[string]lockedProject,len(lockfile.Projects))
+	for _,project:=range lockfile.Projects{checkedOut[project.Path]=project}
+	for _,expected:=range s.ManifestProjects{
+		actual,ok:=checkedOut[expected.Path]
+		if !ok{return fmt.Errorf("repo sync omitted manifest project %s at %s",expected.Name,expected.Path)}
+		if actual.Name!=expected.Name||!strings.EqualFold(actual.Revision,expected.Revision){
+			return fmt.Errorf("checked-out manifest project %s does not match its enqueue-time immutable revision",expected.Path)
+		}
+	}
+	return nil
 }
 
 func ctxDeadlineBudget(ctx context.Context)time.Duration{if d,ok:=ctx.Deadline();ok{return time.Until(d)};return 2*time.Hour}
