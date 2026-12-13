@@ -77,7 +77,7 @@ function normalizeRevision(value: string): string {
   return value;
 }
 
-async function readManifestTree(root: string, manifestPath: string, seen: Set<string>, output: Project[], inheritedRemotes = new Map<string, Remote>(), inheritedDefaultRemote = "", inheritedDefaultRevision = "", manifestBaseUrl = "https://github.com/LineageOS/android"): Promise<void> {
+async function readManifestTree(root: string, manifestPath: string, seen: Set<string>, output: Project[], filesByPath: Map<string, ResolvedManifestFile>, inheritedRemotes = new Map<string, Remote>(), inheritedDefaultRemote = "", inheritedDefaultRevision = "", manifestBaseUrl = "https://github.com/LineageOS/android"): Promise<void> {
   if (!allowedManifestFiles.has(manifestPath) || seen.has(manifestPath)) {
     if (seen.has(manifestPath)) throw new Error("Manifest include cycle detected");
     throw new Error("Manifest includes a file outside the platform allowlist");
@@ -85,8 +85,9 @@ async function readManifestTree(root: string, manifestPath: string, seen: Set<st
   seen.add(manifestPath);
   const target = resolve(root, manifestPath), rel = relative(resolve(root), target);
   if (rel.startsWith("..") || isAbsolute(rel)) throw new Error("Manifest include escapes the configured root");
-  const xml = await readFile(target, "utf8");
-  const doc = attrs(parser.parse(xml).manifest);
+  const file = filesByPath.get(manifestPath);
+  if (!file) throw new Error("Manifest snapshot omits included file: " + manifestPath);
+  const doc = attrs(parser.parse(file.content).manifest);
   if (Object.keys(doc).length === 0) throw new Error("Included manifest has no manifest root");
 
   const remotes = new Map<string, Remote>(inheritedRemotes);
@@ -116,7 +117,7 @@ async function readManifestTree(root: string, manifestPath: string, seen: Set<st
   for (const raw of asList(doc.include as XmlRecord | XmlRecord[] | undefined)) {
     const name = attrs(raw)["@name"];
     if (typeof name !== "string") throw new Error("Manifest include has no name");
-    await readManifestTree(root, name, seen, output, remotes, defaultRemote, defaultRevision, manifestBaseUrl);
+    await readManifestTree(root, name, seen, output, filesByPath, remotes, defaultRemote, defaultRevision, manifestBaseUrl);
   }
   if (doc.submanifest !== undefined) throw new Error("External submanifests are not supported by the immutable resolver");
 }
@@ -160,9 +161,11 @@ async function resolveRemoteRefs(repositoryUrl: string, revisions: string[]): Pr
   return result;
 }
 
-export async function resolveManifestProjects(manifestRoot: string, manifestPath: string, lookup = resolveRemoteRefs): Promise<ResolvedManifestProject[]> {
+export async function resolveManifestProjects(manifestRoot: string, manifestPath: string, lookup = resolveRemoteRefs, manifestFiles?: ResolvedManifestFile[]): Promise<ResolvedManifestProject[]> {
+  const files = manifestFiles ?? await readManifestFiles(manifestRoot, manifestPath);
+  const filesByPath = new Map(files.map(file => [file.path, file]));
   const projects: Project[] = [];
-  await readManifestTree(manifestRoot, manifestPath, new Set(), projects);
+  await readManifestTree(manifestRoot, manifestPath, new Set(), projects, filesByPath);
   const byPath = new Map<string, Project>();
   for (const project of projects) {
     if (byPath.has(project.path)) throw new Error("Manifest contains duplicate project path: " + project.path);
