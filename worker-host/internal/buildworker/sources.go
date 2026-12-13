@@ -128,15 +128,21 @@ func digestSourceTree(root string) ([32]byte, error) {
 		if rel == "." {
 			rel = ""
 		}
-		if rel == ".git" {
-			return filepath.SkipDir
-		}
 		info, err := entry.Info()
 		if err != nil {
 			return err
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("source tree contains a symbolic link at %s", rel)
+		}
+		if rel == ".git" {
+			if !entry.IsDir() && !info.Mode().IsRegular() {
+				return errors.New("source tree Git metadata must be a real directory or regular worktree file")
+			}
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		if !entry.IsDir() && !info.Mode().IsRegular() {
 			return fmt.Errorf("source tree contains a non-regular file at %s", rel)
