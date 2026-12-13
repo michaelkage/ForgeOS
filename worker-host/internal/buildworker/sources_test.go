@@ -8,6 +8,32 @@ import (
 )
 
 
+
+func TestReadStagedSourceRevisionTracksOverlayHEAD(t *testing.T) {
+	workspace := t.TempDir()
+	repository := filepath.Join(workspace, "device", "google", "coral")
+	if err := os.MkdirAll(repository, 0700); err != nil { t.Fatal(err) }
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repository}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
+		if output, err := cmd.CombinedOutput(); err != nil { t.Fatalf("git %v: %v: %s", args, err, output) }
+	}
+	runGit("init")
+	runGit("config", "user.email", "forgeos-test@example.invalid")
+	runGit("config", "user.name", "ForgeOS test")
+	if err := os.WriteFile(filepath.Join(repository, "AndroidProducts.mk"), []byte("first"), 0600); err != nil { t.Fatal(err) }
+	runGit("add", "AndroidProducts.mk")
+	runGit("commit", "-m", "first")
+	first, err := readStagedSourceRevision(context.Background(), workspace, "device/google/coral")
+	if err != nil { t.Fatal(err) }
+	if err := os.WriteFile(filepath.Join(repository, "AndroidProducts.mk"), []byte("second"), 0600); err != nil { t.Fatal(err) }
+	runGit("commit", "-am", "second")
+	second, err := readStagedSourceRevision(context.Background(), workspace, "device/google/coral")
+	if err != nil { t.Fatal(err) }
+	if first == second { t.Fatal("staged source HEAD change was not reflected in provenance") }
+}
+
 func TestVerifyStagedSourceTreeDetectsOverlayMutation(t *testing.T) {
 	workspace := t.TempDir()
 	repository := filepath.Join(workspace, ".forgeos-sources", "000")
