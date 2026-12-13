@@ -542,6 +542,7 @@ func (r *LinuxRuntime) verifyNetworkIsolation(m runtimeMeta)error{
 	if err:=verifyExactAcceptRules(insideForward,insideExpected);err!=nil{return fmt.Errorf("guest egress firewall drift: %w",err)}
 	if len(extractAcceptRules(hostInput))!=0||len(extractAcceptRules(insideInput))!=0{return errors.New("firewall input chain contains an unexpected accept rule")}
 	if strings.Index(hostForward,hostDrop)<lastRuleIndex(hostForward," accept"){return errors.New("host forwarding drop rule does not follow all allowlisted rules")}
+	if strings.Index(insideForward,insideDrop)<lastRuleIndex(insideForward," accept"){return errors.New("guest forwarding drop rule does not follow all allowlisted rules")}
 	if !strings.Contains(n,"ip saddr "+m.NetworkCIDR+" masquerade")||strings.Count(n,"masquerade")!=1{return errors.New("NAT table does not contain exactly the per-VM source masquerade rule")}
 	hostForwarding,err:=os.ReadFile("/proc/sys/net/ipv4/ip_forward");if err!=nil||strings.TrimSpace(string(hostForwarding))!="1"{return errors.New("host IPv4 forwarding is not enabled")}
 	namespaceForwarding,err:=runOutput("/usr/sbin/ip","netns","exec",m.NetNS,"/usr/sbin/sysctl","-n","net.ipv4.ip_forward");if err!=nil||strings.TrimSpace(string(namespaceForwarding))!="1"{return errors.New("guest namespace IPv4 forwarding is not enabled")}
