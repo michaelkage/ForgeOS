@@ -56,8 +56,6 @@ func pinManifest(content string, s Snapshot) ([]byte, []pinnedSource, error) {
 	d:=xml.NewDecoder(strings.NewReader(content));d.Strict=true
 	if err:=d.Decode(&m);err!=nil{return nil,nil,fmt.Errorf("parse embedded Android repo manifest: %w",err)}
 	if m.XMLName.Local!="manifest"{return nil,nil,errors.New("embedded Android repo manifest root must be manifest")}
-	remotes:=map[string]string{};for _,r:=range m.Remotes{remotes[r.Name]=r.Fetch}
-	defaultRemote:=m.Default.Remote
 	pinByPath:=make(map[string]pinnedProject,len(s.ManifestProjects));external:=make([]pinnedSource,0)
 	for _,project:=range s.ManifestProjects{
 		pinByPath[project.Path]=pinnedProject{Name:project.Name,Path:project.Path,Revision:project.Revision}
@@ -65,14 +63,10 @@ func pinManifest(content string, s Snapshot) ([]byte, []pinnedSource, error) {
 	for _,src:=range snapshotSources(s){
 		target:=normalizeRepoURL(src.URL);if target==""{return nil,nil,errors.New("pinned repository URL is invalid")}
 		found:=false
-		for _,p:=range m.Projects{
-			remote:=p.Remote;if remote==""{remote=defaultRemote}
-			fetch,ok:=remotes[remote];if !ok{continue}
-			projectURL:=normalizeRepoURL(strings.TrimRight(fetch,"/")+"/"+strings.TrimLeft(p.Name,"/"))
-			if projectURL!=target{continue}
-			projectPath:=p.Path;if projectPath==""{projectPath=p.Name}
-			if !safeRelativePath(projectPath){return nil,nil,fmt.Errorf("manifest project %s has an unsafe path",p.Name)}
-			pinByPath[projectPath]=pinnedProject{Name:p.Name,Path:projectPath,Revision:src.SHA}
+		for _,project:=range s.ManifestProjects{
+			if normalizeRepoURL(project.RepositoryURL)!=target{continue}
+			if !safeRelativePath(project.Path){return nil,nil,fmt.Errorf("manifest project %s has an unsafe path",project.Name)}
+			pinByPath[project.Path]=pinnedProject{Name:project.Name,Path:project.Path,Revision:src.SHA}
 			found=true
 		}
 		if !found{external=append(external,src)}
