@@ -216,7 +216,13 @@ export async function registerBuildRoutes(app: FastifyInstance): Promise<void> {
         ...sourceInputs.rows.map(source => ({ repositoryUrl: source.repository_url as string, commitSha: source.verified_commit_sha as string }))
       ];
       for (const project of manifestProjects) {
-        const explicitPin = explicitPins.find(source => normalizeRepositoryUrl(source.repositoryUrl) === normalizeRepositoryUrl(project.repositoryUrl));
+        const matchingPins = explicitPins.filter(source => normalizeRepositoryUrl(source.repositoryUrl) === normalizeRepositoryUrl(project.repositoryUrl));
+        const revisions = new Set(matchingPins.map(source => source.commitSha.toLowerCase()));
+        if (revisions.size > 1) {
+          await client.query("ROLLBACK");
+          return reply.code(409).send({ error: "conflicting_verified_source_revisions", message: "The same upstream repository is pinned to conflicting commits by this configuration" });
+        }
+        const explicitPin = matchingPins[0];
         if (explicitPin) project.revision = explicitPin.commitSha.toLowerCase();
       }
       const snapshot = {
