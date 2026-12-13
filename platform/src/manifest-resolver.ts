@@ -20,8 +20,8 @@ export type ResolvedManifestProject = { path: string; name: string; repositoryUr
 function attrs(value: unknown): XmlRecord {
   return value && typeof value === "object" && !Array.isArray(value) ? value as XmlRecord : {};
 }
-function normalizeFetch(fetch: string, name: string): string {
-  const base = new URL(fetch);
+function normalizeFetch(fetch: string, name: string, manifestBaseUrl: string): string {
+  const base = new URL(fetch, manifestBaseUrl);
   if (base.protocol !== "https:" || base.username || base.password || base.search || base.hash ||
       !["github.com", "android.googlesource.com", "gitlab.com"].includes(base.hostname.toLowerCase())) {
     throw new Error("Manifest remote uses an unsupported or unsafe HTTPS host");
@@ -41,7 +41,7 @@ function normalizeRevision(value: string): string {
   return value;
 }
 
-async function readManifestTree(root: string, manifestPath: string, seen: Set<string>, output: Project[]): Promise<void> {
+async function readManifestTree(root: string, manifestPath: string, seen: Set<string>, output: Project[], inheritedRemotes = new Map<string, Remote>(), inheritedDefaultRemote = "", inheritedDefaultRevision = "", manifestBaseUrl = "https://github.com/LineageOS/android"): Promise<void> {
   if (!allowedManifestFiles.has(manifestPath) || seen.has(manifestPath)) {
     if (seen.has(manifestPath)) throw new Error("Manifest include cycle detected");
     throw new Error("Manifest includes a file outside the platform allowlist");
@@ -53,7 +53,7 @@ async function readManifestTree(root: string, manifestPath: string, seen: Set<st
   const doc = attrs(parser.parse(xml).manifest);
   if (Object.keys(doc).length === 0) throw new Error("Included manifest has no manifest root");
 
-  const remotes = new Map<string, Remote>();
+  const remotes = new Map<string, Remote>(inheritedRemotes);
   for (const raw of asList(doc.remote as XmlRecord | XmlRecord[] | undefined)) {
     const item = attrs(raw), name = item["@name"], fetch = item["@fetch"], revision = item["@revision"];
     if (typeof name !== "string" || typeof fetch !== "string" || remotes.has(name)) throw new Error("Manifest contains an invalid or duplicate remote");
@@ -80,7 +80,7 @@ async function readManifestTree(root: string, manifestPath: string, seen: Set<st
   for (const raw of asList(doc.include as XmlRecord | XmlRecord[] | undefined)) {
     const name = attrs(raw)["@name"];
     if (typeof name !== "string") throw new Error("Manifest include has no name");
-    await readManifestTree(root, name, seen, output);
+    await readManifestTree(root, name, seen, output, remotes, defaultRemote, defaultRevision, manifestBaseUrl);
   }
   if (doc.submanifest !== undefined) throw new Error("External submanifests are not supported by the immutable resolver");
 }
@@ -125,7 +125,7 @@ export async function resolveManifestProjects(manifestRoot: string, manifestPath
 
   const groups = new Map<string, Project[]>();
   for (const project of byPath.values()) {
-    const url = normalizeFetch(project.remote, project.name);
+    const url = normalizeFetch(project.remote, project.name, manifestPath === "snippets/crdroid.xml" ? "https://github.com/crdroidandroid/android" : "https://github.com/LineageOS/android");
     const group = groups.get(url) ?? [];
     group.push(project);
     groups.set(url, group);
