@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const providerID = "forgeos-firecracker"
@@ -220,10 +221,42 @@ func writeError(w http.ResponseWriter,status int,code string){writeJSON(w,status
 func signCanonical(key ed25519.PrivateKey,value any)(string,error){b,err:=canonicalJSON(value);if err!=nil{return "",err};return base64.StdEncoding.EncodeToString(ed25519.Sign(key,b)),nil}
 func randomUUID() (string,error) { b:=make([]byte,16);if _,err:=rand.Read(b);err!=nil{return "",err};b[6]=(b[6]&0x0f)|0x40;b[8]=(b[8]&0x3f)|0x80;h:=fmt.Sprintf("%x",b);return h[:8]+"-"+h[8:12]+"-"+h[12:16]+"-"+h[16:20]+"-"+h[20:],nil }
 func canonicalJSON(v any)([]byte,error){raw,err:=json.Marshal(v);if err!=nil{return nil,err};var x any;d:=json.NewDecoder(strings.NewReader(string(raw)));d.UseNumber();if err=d.Decode(&x);err!=nil{return nil,err};return canonicalValue(x)}
-func canonicalValue(v any)([]byte,error){switch x:=v.(type){case map[string]any:
-	keys:=make([]string,0,len(x));for k:=range x{keys=append(keys,k)};sortStrings(keys);var b strings.Builder;b.WriteByte('{');for i,k:=range keys{if i>0{b.WriteByte(',')};kb,_:=json.Marshal(k);vb,e:=canonicalValue(x[k]);if e!=nil{return nil,e};b.Write(kb);b.WriteByte(':');b.Write(vb)};b.WriteByte('}');return []byte(b.String()),nil
-	case []any:var b strings.Builder;b.WriteByte('[');for i,a:=range x{if i>0{b.WriteByte(',')};z,e:=canonicalValue(a);if e!=nil{return nil,e};b.Write(z)};b.WriteByte(']');return []byte(b.String()),nil
-	default:return json.Marshal(v)}}
+func canonicalValue(v any)([]byte,error){
+	switch x:=v.(type){
+	case map[string]any:
+		keys:=make([]string,0,len(x));for k:=range x{keys=append(keys,k)}
+		sortStrings(keys);var b bytes.Buffer;b.WriteByte('{')
+		for i,k:=range keys{if i>0{b.WriteByte(',')};b.Write(appendJSONString(nil,k));vb,e:=canonicalValue(x[k]);if e!=nil{return nil,e};b.WriteByte(':');b.Write(vb)}
+		b.WriteByte('}');return b.Bytes(),nil
+	case []any:
+		var b bytes.Buffer;b.WriteByte('[');for i,a:=range x{if i>0{b.WriteByte(',')};z,e:=canonicalValue(a);if e!=nil{return nil,e};b.Write(z)};b.WriteByte(']');return b.Bytes(),nil
+	case string:
+		return appendJSONString(nil,x),nil
+	case json.Number:
+		n,err:=strconv.ParseFloat(string(x),64);if err!=nil||math.IsNaN(n)||math.IsInf(n,0){return nil,errors.New("invalid JSON number in canonical payload")}
+		if n==0{return []byte("0"),nil}
+		if math.Trunc(n)==n&&math.Abs(n)<1e21{return []byte(strconv.FormatFloat(n,'f',0,64)),nil}
+		return []byte(strconv.FormatFloat(n,'f',-1,64)),nil
+	default:return json.Marshal(v)
+	}
+}
+func appendJSONString(dst []byte,value string)[]byte{
+	dst=append(dst,'"')
+	for _,r:=range value{
+		switch r{
+		case '"':dst=append(dst,'\\','"')
+		case '\\':dst=append(dst,'\\','\\')
+		case '\b':dst=append(dst,'\\','b')
+		case '\f':dst=append(dst,'\\','f')
+		case '\n':dst=append(dst,'\\','n')
+		case '\r':dst=append(dst,'\\','r')
+		case '\t':dst=append(dst,'\\','t')
+		default:
+			if r<0x20{const digits="0123456789abcdef";dst=append(dst,'\\','u','0','0',digits[byte(r)>>4],digits[byte(r)&15])}else{dst=utf8.AppendRune(dst,r)}
+		}
+	}
+	return append(dst,'"')
+}
 func sortStrings(a []string){for i:=1;i<len(a);i++{for j:=i;j>0&&a[j]<a[j-1];j--{a[j],a[j-1]=a[j-1],a[j]}}}
 
 
