@@ -292,8 +292,9 @@ func (s *Server) ProvisionLocal(req ProvisionRequest)(Instance,error){
 func (s *Server) BootstrapLocal(instanceID,credential string)error{
 	if !instancePattern.MatchString(instanceID)||!bootstrapCredentialPattern.MatchString(credential){return errors.New("invalid local bootstrap identity or credential")}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _,ok:=s.instances[instanceID];!ok{return errors.New("prepared worker instance was not found")}
+	_,exists:=s.instances[instanceID]
+	s.mu.Unlock()
+	if !exists{return errors.New("prepared worker instance was not found")}
 	bootstrap,ok:=s.cfg.Runtime.(interface{Bootstrap(string,string)error})
 	if !ok{return errors.New("runtime does not support deferred guest bootstrap")}
 	if err:=bootstrap.Bootstrap(instanceID,credential);err!=nil{return err}
