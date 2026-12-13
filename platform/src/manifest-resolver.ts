@@ -1,0 +1,154 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { resolve, relative, isAbsolute } from "node:path";
+import { readFile } from "node:fs/promises";
+import { XMLParser } from "fast-xml-parser";
+
+const execFileAsync = promisify(execFile);
+const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: "@", allowBooleanAttributes: true });
+const allowedManifestFiles = new Set(["default.xml", "snippets/crdroid.xml", "snippets/lineage.xml"]);
+const shaPattern = /^[a-f0-9]{40}$/i;
+const safePath = (value: string) => value.length > 0 && value.length <= 512 && !value.startsWith("/") &&
+  !/[\x00-\x1f\x7f\\]/.test(value) && value.split("/").every(part => part.length > 0 && part !== "." && part !== "..");
+const asList = <T>(value: T | T[] | undefined): T[] => value === undefined ? [] : Array.isArray(value) ? value : [value];
+type XmlRecord = Record<string, unknown>;
+type Remote = { name: string; fetch: string; revision?: string };
+type Project = { name: string; path: string; remote: string; revision: string };
+
+export type ResolvedManifestProject = { path: string; name: string; repositoryUrl: string; revision: string };
+
+function attrs(value: unknown): XmlRecord {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as XmlRecord : {};
+}
+function normalizeFetch(fetch: string, name: string): string {
+  const base = new URL(fetch);
+  if (base.protocol !== "https:" || base.username || base.password || base.search || base.hash ||
+      !["github.com", "android.googlesource.com", "gitlab.com"].includes(base.hostname.toLowerCase())) {
+    throw new Error("Manifest remote uses an unsupported or unsafe HTTPS host");
+  }
+  const joined = new URL(name.replace(/^\/+/, ""), fetch.endsWith("/") ? fetch : fetch + "/");
+  if (joined.protocol !== "https:" || joined.hostname !== base.hostname || joined.pathname.split("/").includes("..")) {
+    throw new Error("Manifest project resolves outside its declared remote");
+  }
+  return joined.toString().replace(/\/$/, "").replace(/\.git$/, "") + ".git";
+}
+function normalizeRevision(value: string): string {
+  if (shaPattern.test(value)) return value.toLowerCase();
+  if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(value) || value.includes("..") ||
+      value.includes("//") || value.includes("@{") || value.endsWith("/") || value.endsWith(".")) {
+    throw new Error("Manifest contains an invalid Git revision");
+  }
+  return value;
+}
+
+async function readManifestTree(root: string, manifestPath: string, seen: Set<string>, output: Project[]): Promise<void> {
+  if (!allowedManifestFiles.has(manifestPath) || seen.has(manifestPath)) {
+    if (seen.has(manifestPath)) throw new Error("Manifest include cycle detected");
+    throw new Error("Manifest includes a file outside the platform allowlist");
+  }
+  seen.add(manifestPath);
+  const target = resolve(root, manifestPath), rel = relative(resolve(root), target);
+  if (rel.startsWith("..") || isAbsolute(rel)) throw new Error("Manifest include escapes the configured root");
+  const xml = await readFile(target, "utf8");
+  const doc = attrs(parser.parse(xml).manifest);
+  if (Object.keys(doc).length === 0) throw new Error("Included manifest has no manifest root");
+
+  const remotes = new Map<string, Remote>();
+  for (const raw of asList(doc.remote as XmlRecord | XmlRecord[] | undefined)) {
+    const item = attrs(raw), name = item["@name"], fetch = item["@fetch"], revision = item["@revision"];
+    if (typeof name !== "string" || typeof fetch !== "string" || remotes.has(name)) throw new Error("Manifest contains an invalid or duplicate remote");
+    remotes.set(name, { name, fetch, ...(typeof revision === "string" ? { revision } : {}) });
+  }
+  const defaultNode = attrs(doc.default);
+  const defaultRemote = typeof defaultNode["@remote"] === "string" ? defaultNode["@remote"] as string : "";
+  const defaultRevision = typeof defaultNode["@revision"] === "string" ? defaultNode["@revision"] as string : "";
+
+  for (const raw of asList(doc.project as XmlRecord | XmlRecord[] | undefined)) {
+    const item = attrs(raw);
+    const name = item["@name"], projectPath = item["@path"];
+    if (typeof name !== "string" || !name || (projectPath !== undefined && typeof projectPath !== "string")) throw new Error("Manifest project identity is incomplete");
+    const resolvedPath = typeof projectPath === "string" ? projectPath : name;
+    if (!safePath(resolvedPath)) throw new Error("Manifest contains an unsafe project path");
+    const remoteName = typeof item["@remote"] === "string" ? item["@remote"] as string : defaultRemote;
+    const remote = remotes.get(remoteName);
+    if (!remote) throw new Error("Manifest project references an undefined remote: " + remoteName);
+    const revision = typeof item["@revision"] === "string" ? item["@revision"] as string :
+      typeof remote.revision === "string" ? remote.revision : defaultRevision;
+    if (!revision) throw new Error("Manifest project has no effective revision");
+    output.push({ name, path: resolvedPath, remote: remote.fetch, revision: normalizeRevision(revision) });
+  }
+  for (const raw of asList(doc.include as XmlRecord | XmlRecord[] | undefined)) {
+    const name = attrs(raw)["@name"];
+    if (typeof name !== "string") throw new Error("Manifest include has no name");
+    await readManifestTree(root, name, seen, output);
+  }
+  if (doc.submanifest !== undefined) throw new Error("External submanifests are not supported by the immutable resolver");
+}
+
+async function resolveRemoteRefs(repositoryUrl: string, revisions: string[]): Promise<Map<string, string>> {
+  const queries = new Set<string>();
+  for (const revision of revisions) {
+    if (shaPattern.test(revision)) continue;
+    if (revision.startsWith("refs/heads/") || revision.startsWith("refs/tags/")) {
+      queries.add(revision);
+      if (revision.startsWith("refs/tags/")) queries.add(revision + "^{}");
+    } else {
+      queries.add("refs/heads/" + revision);
+      queries.add("refs/tags/" + revision);
+      queries.add("refs/tags/" + revision + "^{}");
+    }
+  }
+  const result = new Map<string, string>();
+  if (queries.size === 0) return result;
+  const args = ["ls-remote", repositoryUrl, ...queries];
+  const { stdout } = await execFileAsync("git", args, {
+    timeout: 30000, maxBuffer: 16 * 1024 * 1024,
+    env: { PATH: process.env.PATH, HOME: "/nonexistent", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" }
+  });
+  for (const line of stdout.split("\n")) {
+    if (!line) continue;
+    const [sha, ref] = line.trim().split(/\s+/);
+    if (shaPattern.test(sha ?? "") && ref) result.set(ref, sha.toLowerCase());
+  }
+  return result;
+}
+
+export async function resolveManifestProjects(manifestRoot: string, manifestPath: string): Promise<ResolvedManifestProject[]> {
+  const projects: Project[] = [];
+  await readManifestTree(manifestRoot, manifestPath, new Set(), projects);
+  const byPath = new Map<string, Project>();
+  for (const project of projects) {
+    if (byPath.has(project.path)) throw new Error("Manifest contains duplicate project path: " + project.path);
+    byPath.set(project.path, project);
+  }
+  if (byPath.size === 0 || byPath.size > 2000) throw new Error("Manifest project count is outside the supported range");
+
+  const groups = new Map<string, Project[]>();
+  for (const project of byPath.values()) {
+    const url = normalizeFetch(project.remote, project.name);
+    const group = groups.get(url) ?? [];
+    group.push(project);
+    groups.set(url, group);
+  }
+  const resolved: ResolvedManifestProject[] = [];
+  for (const [repositoryUrl, entries] of groups) {
+    const refs = await resolveRemoteRefs(repositoryUrl, entries.map(entry => entry.revision));
+    for (const entry of entries) {
+      let revision = entry.revision;
+      if (!shaPattern.test(revision)) {
+        const candidates = revision.startsWith("refs/heads/") || revision.startsWith("refs/tags/") ? [revision] :
+          ["refs/heads/" + revision, "refs/tags/" + revision];
+        let sha: string | undefined;
+        for (const candidate of candidates) {
+          sha = refs.get(candidate + "^{}") ?? refs.get(candidate);
+          if (sha) break;
+        }
+        if (!sha) throw new Error("Unable to resolve manifest revision " + revision + " for " + repositoryUrl);
+        revision = sha;
+      }
+      resolved.push({ path: entry.path, name: entry.name, repositoryUrl, revision });
+    }
+  }
+  resolved.sort((a, b) => a.path.localeCompare(b.path));
+  return resolved;
+}
