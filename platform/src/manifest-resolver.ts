@@ -163,7 +163,7 @@ async function resolveRemoteRefs(repositoryUrl: string, revisions: string[]): Pr
 
 export async function resolveManifestProjects(manifestRoot: string, manifestPath: string, lookup = resolveRemoteRefs, manifestFiles?: ResolvedManifestFile[]): Promise<ResolvedManifestProject[]> {
   const files = manifestFiles ?? await readManifestFiles(manifestRoot, manifestPath);
-  const filesByPath = new Map(files.map(file => [file.path, file]));
+  const filesByPath = new Map<string, ResolvedManifestFile>(files.map(file => [file.path, file] as const));
   const projects: Project[] = [];
   await readManifestTree(manifestRoot, manifestPath, new Set(), projects, filesByPath);
   const byPath = new Map<string, Project>();
