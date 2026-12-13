@@ -189,7 +189,7 @@ func (r *LinuxRuntime) Bootstrap(id,credential string)error{
 
 func (r *LinuxRuntime) Evidence(id string)(IsolationProfile,error){
 	r.mu.Lock();defer r.mu.Unlock()
-	m,err:=r.readMeta(id);if err!=nil||m.Phase!="running"{return IsolationProfile{},errors.New("isolation evidence is unavailable")};if err:=verifyHostHardening();err!=nil{return IsolationProfile{},err};if err:=verifyNetworkPools();err!=nil{return IsolationProfile{},err};r.hostVerifiedAt=time.Now();if err:=r.verifyFirecrackerInCgroup(m);err!=nil{return IsolationProfile{},err};if err:=r.verifyCgroupLimits(m);err!=nil{return IsolationProfile{},err};if err:=r.verifyNetworkIsolation(m);err!=nil{return IsolationProfile{},err};if err:=r.moveKvmPitThreads();err!=nil{return IsolationProfile{},err};r.verifiedAt[id]=time.Now();if p,ok:=r.evidence[id];ok{return p,nil};return IsolationProfile{FirecrackerMicroVM:true,DedicatedKernel:true,Jailer:true,NonRootVMM:true,NoHostMounts:true,NoContainerSocket:true,NoHostPIDNamespace:true,EncryptedEphemeralDisk:true,HardCPULimit:true,HardMemoryLimit:true,HardDiskLimit:true,HardProcessLimit:true,WallTimeLimit:true,EgressFiltering:true,MetadataBlocked:true,DestroyAfterJob:true,EgressPolicyID:m.EgressPolicyID,Resources:m.Resources},nil
+	m,err:=r.readMeta(id);if err!=nil||m.Phase!="running"{return IsolationProfile{},errors.New("isolation evidence is unavailable")};if err:=verifyHostHardening();err!=nil{return IsolationProfile{},err};if err:=r.verifyNetworkPools();err!=nil{return IsolationProfile{},err};r.hostVerifiedAt=time.Now();if err:=r.verifyFirecrackerInCgroup(m);err!=nil{return IsolationProfile{},err};if err:=r.verifyCgroupLimits(m);err!=nil{return IsolationProfile{},err};if err:=r.verifyNetworkIsolation(m);err!=nil{return IsolationProfile{},err};if err:=r.moveKvmPitThreads();err!=nil{return IsolationProfile{},err};r.verifiedAt[id]=time.Now();if p,ok:=r.evidence[id];ok{return p,nil};return IsolationProfile{FirecrackerMicroVM:true,DedicatedKernel:true,Jailer:true,NonRootVMM:true,NoHostMounts:true,NoContainerSocket:true,NoHostPIDNamespace:true,EncryptedEphemeralDisk:true,HardCPULimit:true,HardMemoryLimit:true,HardDiskLimit:true,HardProcessLimit:true,WallTimeLimit:true,EgressFiltering:true,MetadataBlocked:true,DestroyAfterJob:true,EgressPolicyID:m.EgressPolicyID,Resources:m.Resources},nil
 }
 
 func (r *LinuxRuntime) Inspect(id string)(string,error){
@@ -233,7 +233,7 @@ func (r *LinuxRuntime) preflight()error{
 	if err:=syscall.Statfs("/sys/fs/cgroup",&fs);err!=nil{return err}
 	if uint64(fs.Type)!=0x63677270{return errors.New("cgroup v2 is required")}
 	if err:=verifyHostHardening();err!=nil{return err}
-	if err:=os.MkdirAll("/run/netns",0755);err!=nil{return err};if err:=verifyRootPath("/run/netns");err!=nil{return err};if err:=verifyNetworkPools();err!=nil{return err}
+	if err:=os.MkdirAll("/run/netns",0755);err!=nil{return err};if err:=verifyRootPath("/run/netns");err!=nil{return err};if err:=r.verifyNetworkPools();err!=nil{return err}
 	if err:=r.ensureDelegatedCgroupParent();err!=nil{return err}
 	for _,p:=range []string{r.cfg.JailerPath,r.cfg.FirecrackerPath,"/usr/sbin/cryptsetup","/usr/bin/fallocate","/usr/sbin/mkfs.ext4","/usr/bin/mount","/usr/bin/umount","/usr/sbin/ip","/usr/sbin/nft","/usr/bin/setfacl","/usr/bin/getfacl"}{if _,err:=os.Stat(p);err!=nil{return fmt.Errorf("required host executable %s unavailable",p)}}
 	return nil
@@ -592,10 +592,33 @@ func lastRuleIndex(chain,needle string)int{
 func unixMajor(dev uint64)uint64{return (dev>>8)&0xfff|(dev>>32)&0xfffff000}
 func unixMinor(dev uint64)uint64{return dev&0xff|(dev>>12)&0xffffff00}
 
-func verifyNetworkPools()error{
+func (r *LinuxRuntime) r.verifyNetworkPools()error{
+	owned:=map[string]bool{}
+	entries,err:=os.ReadDir(r.cfg.StateDir);if err!=nil&&!os.IsNotExist(err){return err}
+	for _,entry:=range entries{
+		if !entry.IsDir()||!instancePattern.MatchString(entry.Name()){continue}
+		meta,err:=r.readMeta(entry.Name());if err!=nil{return fmt.Errorf("cannot verify ownership of VM network interfaces: %w",err)}
+		owned[meta.HostVeth]=true;owned[meta.GuestVeth]=true
+	}
+	return verifyNetworkPools(owned)
+}
+
+func verifyNetworkPools(owned map[string]bool)error{
 	out,err:=runOutput("/usr/sbin/ip","-4","route","show","table","all");if err!=nil{return fmt.Errorf("inspect host IPv4 routes: %w",err)}
 	pools:=[]netip.Prefix{netip.MustParsePrefix("10.252.0.0/16"),netip.MustParsePrefix("10.253.0.0/16")}
-	for _,line:=range strings.Split(string(out),"\n"){fields:=strings.Fields(line);owned:=false;for i,token:=range fields{if token=="dev"&&i+1<len(fields)&&(strings.HasPrefix(fields[i+1],"fv")||strings.HasPrefix(fields[i+1],"fh")){owned=true;break}};if owned{continue};for _,token:=range fields{if p,e:=netip.ParsePrefix(token);e==nil{for _,pool:=range pools{if p.Contains(pool.Addr())||pool.Contains(p.Addr()){return fmt.Errorf("host route %s overlaps reserved Firecracker network pool %s",p,pool)}}};if a,e:=netip.ParseAddr(token);e==nil{for _,pool:=range pools{if pool.Contains(a){return fmt.Errorf("host address %s overlaps reserved Firecracker network pool %s",a,pool)}}}}}
+	for _,line:=range strings.Split(string(out),"\n"){
+		fields:=strings.Fields(line);isOwned:=false
+		for i,token:=range fields{if token=="dev"&&i+1<len(fields)&&owned[fields[i+1]]{isOwned=true;break}}
+		if isOwned{continue}
+		for _,token:=range fields{
+			if p,e:=netip.ParsePrefix(token);e==nil{
+				for _,pool:=range pools{if p.Contains(pool.Addr())||pool.Contains(p.Addr()){return fmt.Errorf("host route %s overlaps reserved Firecracker network pool %s",p,pool)}}
+			}
+			if a,e:=netip.ParseAddr(token);e==nil{
+				for _,pool:=range pools{if pool.Contains(a){return fmt.Errorf("host address %s overlaps reserved Firecracker network pool %s",a,pool)}}
+			}
+		}
+	}
 	return nil
 }
 
@@ -653,7 +676,7 @@ func (r *LinuxRuntime) SweepExpired()error{
 	if !hasVM{return nil}
 	if time.Since(r.hostVerifiedAt)>=5*time.Second{
 		if err:=verifyHostHardening();err!=nil{return r.terminateAllForHostDrift(err)}
-		if err:=verifyNetworkPools();err!=nil{return r.terminateAllForHostDrift(err)}
+		if err:=r.verifyNetworkPools();err!=nil{return r.terminateAllForHostDrift(err)}
 		if err:=r.moveKvmPitThreads();err!=nil{return r.terminateAllForHostDrift(err)}
 		r.hostVerifiedAt=time.Now()
 	}
