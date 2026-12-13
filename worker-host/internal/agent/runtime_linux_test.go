@@ -46,3 +46,22 @@ func TestVerifyExactAcceptRulesAcceptsOnlyThePinnedEgressSet(t *testing.T) {
 		t.Fatalf("expected exact allowlist to pass: %v", err)
 	}
 }
+
+func TestSweepExpiredKeepsPreparedVMAliveForDeferredBootstrap(t *testing.T) {
+	stateDir := t.TempDir()
+	id := "12345678-1234-4234-8234-123456789abc"
+	now := time.Now()
+	runtime := &LinuxRuntime{
+		cfg: LinuxConfig{StateDir: stateDir},
+		verifiedAt: map[string]time.Time{id: now},
+		terminating: map[string]bool{},
+		hostVerifiedAt: now,
+	}
+	if err := os.MkdirAll(filepath.Join(stateDir, id), 0700); err != nil { t.Fatal(err) }
+	meta := runtimeMeta{ID: id, Phase: "prepared", Deadline: now.Add(time.Hour)}
+	if err := runtime.writeMeta(meta); err != nil { t.Fatal(err) }
+	if err := runtime.SweepExpired(); err != nil { t.Fatal(err) }
+	got, err := runtime.readMeta(id)
+	if err != nil { t.Fatal(err) }
+	if got.Phase != "prepared" { t.Fatalf("prepared VM phase changed to %q before guest bootstrap", got.Phase) }
+}
