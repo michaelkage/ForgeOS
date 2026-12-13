@@ -21,6 +21,12 @@ var githubPartPattern = regexp.MustCompile("^[A-Za-z0-9_.-]+$")
 var codenamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,63}$`)
 var branchPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$`)
 
+type manifestFileSnapshot struct {
+	Path string `json:"path"`
+	Content string `json:"content"`
+	SHA256 string `json:"sha256"`
+}
+
 type manifestProjectLock struct {
 	Path string `json:"path"`
 	Name string `json:"name"`
@@ -56,6 +62,7 @@ type Snapshot struct {
 		SHA256 string `json:"sha256"`
 		Content string `json:"content"`
 	} `json:"manifest"`
+	ManifestFiles []manifestFileSnapshot `json:"manifestFiles"`
 	ManifestProjects []manifestProjectLock `json:"manifestProjects"`
 	DeviceTree struct {
 		RepositoryURL string `json:"repositoryUrl"`
@@ -116,6 +123,24 @@ func ParseSnapshot(raw []byte, expected string) (Snapshot,error) {
 	expectedManifest:="default.xml";if s.Configuration.ROMBase=="crdroid"{expectedManifest="snippets/crdroid.xml"}
 	if s.Manifest.Path!=expectedManifest||s.Manifest.Branch==""||len(s.Manifest.Content)==0||len(s.Manifest.Content)>2*1024*1024{return s,errors.New("manifest snapshot does not match the selected ROM base or size policy")}
 	manifestHash:=sha256.Sum256([]byte(s.Manifest.Content));if hex.EncodeToString(manifestHash[:])!=s.Manifest.SHA256{return s,errors.New("embedded manifest content digest mismatch")}
+	if len(s.ManifestFiles)==0||len(s.ManifestFiles)>10{return s,errors.New("manifest file snapshot must contain between 1 and 10 files")}
+	manifestRootFound:=false
+	manifestBytes:=0
+	previousManifestPath:=""
+	for _,file:=range s.ManifestFiles{
+		if !safeRelativePath(file.Path)||file.Path==""||!digestPattern.MatchString(file.SHA256)||len(file.Content)==0{return s,errors.New("immutable manifest file identity is invalid")}
+		if previousManifestPath!=""&&previousManifestPath>=file.Path{return s,errors.New("manifest files must be unique and sorted by path")}
+		previousManifestPath=file.Path
+		manifestBytes+=len(file.Content)
+		if manifestBytes>2*1024*1024{return s,errors.New("combined manifest file snapshot exceeds 2 MiB")}
+		digest:=sha256.Sum256([]byte(file.Content))
+		if hex.EncodeToString(digest[:])!=file.SHA256{return s,fmt.Errorf("manifest file digest mismatch: %s",file.Path)}
+		if file.Path==s.Manifest.Path{
+			manifestRootFound=true
+			if file.Content!=s.Manifest.Content||file.SHA256!=s.Manifest.SHA256{return s,errors.New("root manifest file differs from the validated manifest snapshot")}
+		}
+	}
+	if !manifestRootFound{return s,errors.New("manifest file snapshot omits the selected root manifest")}
 	if len(s.ManifestProjects)==0||len(s.ManifestProjects)>2000{return s,errors.New("manifest project lock must contain between 1 and 2000 projects")}
 	previousPath:=""
 	for _,project:=range s.ManifestProjects{
