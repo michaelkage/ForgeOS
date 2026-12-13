@@ -97,7 +97,13 @@ func captureSourceLockfile(ctx context.Context,workspace string,s Snapshot,exter
 		if err:=verifyStagedSourceTree(workspace,i,source,destination);err!=nil{return out,err}
 		if _,ok:=seen[destination];ok{return out,fmt.Errorf("external pinned source collides with synced project path %q",destination)}
 		seen[destination]=struct{}{}
-		out.Projects=append(out.Projects,lockedProject{Path:destination,Name:source.URL,Revision:strings.ToLower(source.SHA)})
+		revision:=source.SHA
+		if source.SourcePath=="" {
+			revision,err=readStagedSourceRevision(ctx,workspace,destination)
+			if err!=nil{return out,fmt.Errorf("read staged %s source revision: %w",source.Kind,err)}
+		}
+		if !commitPattern.MatchString(revision){return out,fmt.Errorf("staged %s source returned an invalid commit ID",source.Kind)}
+		out.Projects=append(out.Projects,lockedProject{Path:destination,Name:source.URL,Revision:strings.ToLower(revision)})
 	}
 	sort.Slice(out.Projects,func(i,j int)bool{return out.Projects[i].Path<out.Projects[j].Path})
 	if len(out.Projects)==0{return out,errors.New("repo sync produced an empty source lockfile")}
