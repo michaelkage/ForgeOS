@@ -92,8 +92,9 @@ func captureSourceLockfile(ctx context.Context,workspace string,s Snapshot,exter
 		out.Projects=append(out.Projects,lockedProject{Path:fields[0],Name:fields[1],Revision:strings.ToLower(fields[2])})
 		if len(out.Projects)>2000{return out,errors.New("Android source project count exceeds 2000")}
 	}
-	for _,source:=range external{
+	for i,source:=range external{
 		destination,err:=sourceDestination(source,s.Device.Codename);if err!=nil{return out,err}
+		if err:=verifyStagedSourceTree(workspace,i,source,destination);err!=nil{return out,err}
 		if _,ok:=seen[destination];ok{return out,fmt.Errorf("external pinned source collides with synced project path %q",destination)}
 		seen[destination]=struct{}{}
 		out.Projects=append(out.Projects,lockedProject{Path:destination,Name:source.URL,Revision:strings.ToLower(source.SHA)})
