@@ -54,7 +54,7 @@ func TestVerifyExactAcceptRulesAcceptsOnlyThePinnedEgressSet(t *testing.T) {
 
 func TestSweepExpiredKeepsPreparedVMAliveForDeferredBootstrap(t *testing.T) {
 	stateDir := t.TempDir()
-	id := "12345678-1234-4234-8234-123456789abc"
+	id := "fc-1234567890abcdef1234567890abcdef"
 	now := time.Now()
 	runtime := &LinuxRuntime{
 		cfg: LinuxConfig{StateDir: stateDir},
