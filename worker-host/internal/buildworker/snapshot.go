@@ -49,6 +49,12 @@ type Snapshot struct {
 		SHA256 string `json:"sha256"`
 		Content string `json:"content"`
 	} `json:"manifest"`
+	ManifestProjects []struct {
+		Path string `json:"path"`
+		Name string `json:"name"`
+		RepositoryURL string `json:"repositoryUrl"`
+		Revision string `json:"revision"`
+	} `json:"manifestProjects"`
 	DeviceTree struct {
 		RepositoryURL string `json:"repositoryUrl"`
 		Branch string `json:"branch"`
@@ -108,6 +114,13 @@ func ParseSnapshot(raw []byte, expected string) (Snapshot,error) {
 	expectedManifest:="default.xml";if s.Configuration.ROMBase=="crdroid"{expectedManifest="snippets/crdroid.xml"}
 	if s.Manifest.Path!=expectedManifest||s.Manifest.Branch==""||len(s.Manifest.Content)==0||len(s.Manifest.Content)>2*1024*1024{return s,errors.New("manifest snapshot does not match the selected ROM base or size policy")}
 	manifestHash:=sha256.Sum256([]byte(s.Manifest.Content));if hex.EncodeToString(manifestHash[:])!=s.Manifest.SHA256{return s,errors.New("embedded manifest content digest mismatch")}
+	if len(s.ManifestProjects)==0||len(s.ManifestProjects)>2000{return s,errors.New("manifest project lock must contain between 1 and 2000 projects")}
+	previousPath:=""
+	for _,project:=range s.ManifestProjects{
+		if !safeRelativePath(project.Path)||project.Path==""||project.Name==""||len(project.Name)>512||!commitPattern.MatchString(project.Revision)||!validManifestRepositoryURL(project.RepositoryURL){return s,errors.New("immutable manifest project identity is invalid")}
+		if previousPath!=""&&previousPath>=project.Path{return s,errors.New("immutable manifest projects must be unique and sorted by path")}
+		previousPath=project.Path
+	}
 	if len(s.SourceInputs)>100{return s,errors.New("too many pinned source inputs")}
 	for _,src:=range s.SourceInputs{if (src.SourceKind!="device"&&src.SourceKind!="kernel"&&src.SourceKind!="vendor")||!commitPattern.MatchString(src.CommitSHA)||!validGitHubURL(src.RepositoryURL)||!validGitRef(src.Branch)||!safeRelativePath(src.SourcePath){return s,errors.New("pinned source identity is invalid")}}
 	if !commitPattern.MatchString(s.DeviceTree.CommitSHA)||!validGitHubURL(s.DeviceTree.RepositoryURL)||!validGitRef(s.DeviceTree.Branch)||!safeRelativePath(s.DeviceTree.SourcePath){return s,errors.New("device tree source identity is invalid")}
@@ -124,6 +137,10 @@ func safeRelativePath(value string)bool{
 	if len(value)>512||strings.HasPrefix(value,"/")||strings.Contains(value,"\\")||path.Clean(value)!=value||value=="."||value==".."||strings.HasPrefix(value,"../"){return false}
 	for _,r:=range value{if r<0x20||r==0x7f{return false}}
 	return true
+}
+func validManifestRepositoryURL(value string)bool{
+	u,err:=url.Parse(value);if err!=nil||u.Scheme!="https"||u.Host==""||u.User!=nil||u.RawQuery!=""||u.Fragment!=""{return false}
+	switch strings.ToLower(u.Hostname()){case "github.com","android.googlesource.com","gitlab.com":return true;default:return false}
 }
 func validGitHubURL(value string)bool{
 	u,err:=url.Parse(value);if err!=nil||u.Scheme!="https"||u.Host!="github.com"||u.User!=nil||u.RawQuery!=""||u.Fragment!=""{return false}
