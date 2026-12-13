@@ -36,6 +36,8 @@ From this directory:
     psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/003_build_queue.sql
     psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/004_artifact_storage.sql
     psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/005_build_job_events.sql
+    psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/006_guest_bootstrap_credentials.sql
+    psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/007_source_lockfiles.sql
     npm install
     npm run typecheck
     npm test
