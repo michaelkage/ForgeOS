@@ -21,6 +21,7 @@ type ProvisionRequest struct {
 	Resources Resources `json:"resources"`
 	EgressPolicyID string `json:"egressPolicyId"`
 	BootstrapCredential string `json:"bootstrapCredential"`
+	DeferBootstrap bool `json:"-"`
 }
 
 type Instance struct {
