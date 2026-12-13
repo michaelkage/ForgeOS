@@ -3,7 +3,7 @@ import test from "node:test";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { resolveImmutableRevision, resolveManifestProjects } from "./manifest-resolver.js";
+import { readManifestFiles, resolveImmutableRevision, resolveManifestProjects } from "./manifest-resolver.js";
 
 test("resolves mutable branch names to immutable commit IDs", () => {
   const refs = new Map([["refs/heads/17.0", "a".repeat(40)]]);
@@ -40,6 +40,9 @@ test("resolves included projects using inherited remotes and immutable refs", as
     await writeFile(join(root, "snippets/lineage.xml"), `<manifest>
       <project name="LineageOS/android_frameworks_base" path="frameworks/base"/>
     </manifest>`);
+    const manifestFiles = await readManifestFiles(root, "default.xml");
+    assert.deepEqual(manifestFiles.map(file => file.path), ["default.xml", "snippets/lineage.xml"]);
+    assert.ok(manifestFiles.every(file => /^[a-f0-9]{64}$/.test(file.sha256)));
     const lookedUp: string[] = [];
     const resolved = await resolveManifestProjects(root, "default.xml", async (url, revisions) => {
       lookedUp.push(url);
