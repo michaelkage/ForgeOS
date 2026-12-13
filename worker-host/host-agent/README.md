@@ -9,7 +9,7 @@ The unit uses `Delegate=yes`. Install the accompanying `forgeos-host.slice` and 
 Recommended host runtime paths:
 - `StateDir=/var/lib/forgeos-host-agent` (mode 0700, on a block-backed filesystem)
 - `ChrootBase=/srv/forgeos-jailer` (mode 0700)
-- `CgroupParent=system.slice/forgeos-host-agent.service/instances`
+- `CgroupParent=forgeos-host.slice/forgeos-host-agent.service/instances`
 
 The service needs root because it configures KVM ACLs, cgroups, namespaces, TAP/veth networking, nftables, encrypted disks, mounts, and the Firecracker jailer. The host attestation private key and TLS private key remain on the host, root-owned and mode 0600. Never copy either private key into the guest image. The guest image receives only the Ed25519 public key.
 
