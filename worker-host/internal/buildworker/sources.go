@@ -71,6 +71,21 @@ func checkoutExternalSources(ctx context.Context,workspace string,s Snapshot,sou
 }
 
 
+func readStagedSourceRevision(ctx context.Context, workspace, destination string) (string, error) {
+	repository := filepath.Join(workspace, destination)
+	cmd := exec.CommandContext(ctx, "git", "-C", repository, "rev-parse", "--verify", "HEAD")
+	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0"}
+	output, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("read staged Git HEAD: %w", err)
+	}
+	revision := strings.TrimSpace(string(output))
+	if !commitPattern.MatchString(revision) {
+		return "", errors.New("staged Git HEAD is not a full commit ID")
+	}
+	return strings.ToLower(revision), nil
+}
+
 func verifyStagedSourceTree(workspace string, index int, source pinnedSource, destination string) error {
 	repositoryDir := filepath.Join(workspace, ".forgeos-sources", fmt.Sprintf("%03d", index))
 	sourceRoot := repositoryDir
@@ -112,6 +127,9 @@ func digestSourceTree(root string) ([32]byte, error) {
 		}
 		if rel == "." {
 			rel = ""
+		}
+		if rel == ".git" {
+			return filepath.SkipDir
 		}
 		info, err := entry.Info()
 		if err != nil {
