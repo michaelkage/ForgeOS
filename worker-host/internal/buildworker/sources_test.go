@@ -3,7 +3,6 @@ package buildworker
 import (
 	"strings"
 	"os"
-	"bytes"
 	"path/filepath"
 	"testing"
 )
