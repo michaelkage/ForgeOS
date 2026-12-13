@@ -15,6 +15,7 @@ func validSnapshot()map[string]any{
 		"configuration":map[string]any{"id":"123e4567-e89b-42d3-a456-426614174000","name":"Test","romBase":"lineage","rootMethod":"none","manifestRevision":"lineage-22.2","options":map[string]any{"includeGapps":false,"includeMicroG":false,"debloatPackages":[]string{},"featureFlags":map[string]bool{}}},
 		"device":map[string]any{"id":"123e4567-e89b-42d3-a456-426614174001","codename":"test_device","manufacturer":"Test","model":"Device","architecture":"arm64"},
 		"manifest":map[string]any{"path":"default.xml","branch":"lineage-22.2","sha256":hex.EncodeToString(sum[:]),"content":manifest},
+		"manifestFiles":[]any{map[string]any{"path":"default.xml","content":manifest,"sha256":hex.EncodeToString(sum[:])}},
 		"manifestProjects":[]any{map[string]any{"path":"device/test/device","name":"LineageOS/android_device_test_device","repositoryUrl":"https://github.com/LineageOS/android_device_test_device","revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
 		"deviceTree":map[string]any{"repositoryUrl":"https://github.com/LineageOS/android_device_test_device","branch":"lineage-22.2","sourcePath":"","commitSha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
 		"sourceInputs":[]any{},
