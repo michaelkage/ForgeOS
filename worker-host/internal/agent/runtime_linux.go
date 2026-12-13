@@ -371,16 +371,22 @@ func (r *LinuxRuntime) setupNetwork(m runtimeMeta,cidrs []string)error{
 	allow:=make([]string,0,len(cidrs));for _,raw:=range cidrs{if e:=validateEgressCIDR(raw);e!=nil{return e};allow=append(allow,raw)}
 	var host strings.Builder
 	host.WriteString("table inet "+m.PolicyTable+" { chain input { type filter hook input priority -300; policy accept; iifname \""+m.HostVeth+"\" drop; } chain forward { type filter hook forward priority -300; policy accept; ")
-	for _,cidr:=range allow{host.WriteString("iifname \""+m.HostVeth+"\" ip daddr "+cidr+" tcp dport 443 accept; ")}
-	for _,ip:=range r.cfg.DNSResolvers{host.WriteString("iifname \""+m.HostVeth+"\" ip daddr "+ip+" udp dport 53 accept; iifname \""+m.HostVeth+"\" ip daddr "+ip+" tcp dport 53 accept; ")}
-	host.WriteString("iifname \""+m.HostVeth+"\" drop; oifname \""+m.HostVeth+"\" ct state established,related accept; } }\n")
+	for _,cidr:=range allow{host.WriteString(fmt.Sprintf(`iifname "%s" oifname != "lo" ip saddr %s ip daddr %s tcp dport 443 accept; `,m.HostVeth,m.GuestIP,cidr))}
+	for _,ip:=range r.cfg.DNSResolvers{
+		host.WriteString(fmt.Sprintf(`iifname "%s" oifname != "lo" ip saddr %s ip daddr %s udp dport 53 accept; `,m.HostVeth,m.GuestIP,ip))
+		host.WriteString(fmt.Sprintf(`iifname "%s" oifname != "lo" ip saddr %s ip daddr %s tcp dport 53 accept; `,m.HostVeth,m.GuestIP,ip))
+	}
+	host.WriteString(fmt.Sprintf(`oifname "%s" ct state established,related accept; oifname "%s" drop; iifname "%s" drop; } }\n`,m.HostVeth,m.HostVeth,m.HostVeth))
 	host.WriteString("table ip "+m.NATTable+" { chain postrouting { type nat hook postrouting priority srcnat; policy accept; ip saddr "+m.NetworkCIDR+" masquerade; } }\n")
 	if err:=runInput(context.Background(),"/usr/sbin/nft",[]byte(host.String()),"-f","-");err!=nil{return err}
 	var inside strings.Builder
 	inside.WriteString("table inet forgeos_guest { chain input { type filter hook input priority -300; policy accept; iifname \""+m.Tap+"\" drop; } chain forward { type filter hook forward priority -300; policy drop; ")
-	for _,cidr:=range allow{inside.WriteString("iifname \""+m.Tap+"\" oifname \""+m.GuestVeth+"\" ip daddr "+cidr+" tcp dport 443 accept; ")}
-	for _,ip:=range r.cfg.DNSResolvers{inside.WriteString("iifname \""+m.Tap+"\" oifname \""+m.GuestVeth+"\" ip daddr "+ip+" udp dport 53 accept; iifname \""+m.Tap+"\" oifname \""+m.GuestVeth+"\" ip daddr "+ip+" tcp dport 53 accept; ")}
-	inside.WriteString("iifname \""+m.Tap+"\" drop; oifname \""+m.Tap+"\" ct state established,related accept; } }\n")
+	for _,cidr:=range allow{inside.WriteString(fmt.Sprintf(`iifname "%s" oifname "%s" ip saddr %s ip daddr %s tcp dport 443 accept; `,m.Tap,m.GuestVeth,m.GuestIP,cidr))}
+	for _,ip:=range r.cfg.DNSResolvers{
+		inside.WriteString(fmt.Sprintf(`iifname "%s" oifname "%s" ip saddr %s ip daddr %s udp dport 53 accept; `,m.Tap,m.GuestVeth,m.GuestIP,ip))
+		inside.WriteString(fmt.Sprintf(`iifname "%s" oifname "%s" ip saddr %s ip daddr %s tcp dport 53 accept; `,m.Tap,m.GuestVeth,m.GuestIP,ip))
+	}
+	inside.WriteString(fmt.Sprintf(`iifname "%s" oifname "%s" ct state established,related accept; iifname "%s" drop; } }\n`,m.GuestVeth,m.Tap,m.Tap))
 	return runInput(context.Background(),"/usr/sbin/ip",[]byte(inside.String()),"netns","exec",m.NetNS,"nft","-f","-")
 }
 
