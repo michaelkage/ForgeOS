@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -15,7 +16,9 @@ import (
 )
 
 type schedulerRuntime struct{mu sync.Mutex;states map[string]string;provisions int}
-func(r *schedulerRuntime)Provision(_ ProvisionRequest,id string)error{r.mu.Lock();defer r.mu.Unlock();r.provisions++;r.states[id]="running";return nil}
+func(r *schedulerRuntime)Provision(req ProvisionRequest,id string)error{r.mu.Lock();defer r.mu.Unlock();r.provisions++;if req.DeferBootstrap{r.states[id]="prepared"}else{r.states[id]="running"};return nil}
+func(r *schedulerRuntime)Bootstrap(id,credential string)error{r.mu.Lock();defer r.mu.Unlock();if credential==""||r.states[id]!="prepared"{return errors.New("invalid deferred bootstrap")};r.states[id]="running";return nil}
+func(r *schedulerRuntime)Evidence(id string)(IsolationProfile,error){r.mu.Lock();defer r.mu.Unlock();if r.states[id]!="running"{return IsolationProfile{},errors.New("not running")};return IsolationProfile{FirecrackerMicroVM:true,DestroyAfterJob:true},nil}
 func(r *schedulerRuntime)Inspect(id string)(string,error){r.mu.Lock();defer r.mu.Unlock();state,ok:=r.states[id];if !ok{return "stopped",nil};return state,nil}
 func(r *schedulerRuntime)Terminate(id string)error{r.mu.Lock();defer r.mu.Unlock();r.states[id]="stopped";return nil}
 
