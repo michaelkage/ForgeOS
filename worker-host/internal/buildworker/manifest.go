@@ -33,10 +33,9 @@ type localManifest struct { XMLName xml.Name `xml:"manifest"`; Extends []pinnedP
 type pinnedSource struct { Kind string; URL string; SHA string; SourcePath string }
 
 func normalizeRepoURL(raw string) string {
-	raw = strings.TrimSuffix(raw, ".git")
 	u, err := url.Parse(raw)
 	if err != nil { return "" }
-	u.Path = path.Clean(u.Path)
+	u.Path = strings.TrimSuffix(path.Clean(u.Path), ".git")
 	return strings.TrimRight(u.String(), "/")
 }
 
