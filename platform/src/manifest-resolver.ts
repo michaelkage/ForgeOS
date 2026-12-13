@@ -125,7 +125,7 @@ async function resolveRemoteRefs(repositoryUrl: string, revisions: string[]): Pr
   return result;
 }
 
-export async function resolveManifestProjects(manifestRoot: string, manifestPath: string): Promise<ResolvedManifestProject[]> {
+export async function resolveManifestProjects(manifestRoot: string, manifestPath: string, lookup = resolveRemoteRefs): Promise<ResolvedManifestProject[]> {
   const projects: Project[] = [];
   await readManifestTree(manifestRoot, manifestPath, new Set(), projects);
   const byPath = new Map<string, Project>();
@@ -148,7 +148,7 @@ export async function resolveManifestProjects(manifestRoot: string, manifestPath
   for (let offset = 0; offset < batches.length; offset += concurrency) {
     const batch = batches.slice(offset, offset + concurrency);
     const results = await Promise.all(batch.map(async ([repositoryUrl, entries]) => {
-      const refs = await resolveRemoteRefs(repositoryUrl, entries.map(entry => entry.revision));
+      const refs = await lookup(repositoryUrl, entries.map(entry => entry.revision));
       return entries.map(entry => {
         let revision: string;
         try { revision = resolveImmutableRevision(entry.revision, refs); }
