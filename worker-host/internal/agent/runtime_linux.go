@@ -592,7 +592,7 @@ func lastRuleIndex(chain,needle string)int{
 func unixMajor(dev uint64)uint64{return (dev>>8)&0xfff|(dev>>32)&0xfffff000}
 func unixMinor(dev uint64)uint64{return dev&0xff|(dev>>12)&0xffffff00}
 
-func (r *LinuxRuntime) r.verifyNetworkPools()error{
+func (r *LinuxRuntime) verifyNetworkPools()error{
 	owned:=map[string]bool{}
 	entries,err:=os.ReadDir(r.cfg.StateDir);if err!=nil&&!os.IsNotExist(err){return err}
 	for _,entry:=range entries{
