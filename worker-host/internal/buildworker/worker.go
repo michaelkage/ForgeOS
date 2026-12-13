@@ -114,8 +114,14 @@ func captureSourceLockfile(ctx context.Context,workspace string,s Snapshot,exter
 }
 
 func verifyManifestProjectLockfile(lockfile sourceLockfile,s Snapshot)error{
+	if len(lockfile.Projects)!=len(s.ManifestProjects){
+		return fmt.Errorf("checked-out Android project set differs from enqueue-time manifest lock: expected %d projects, found %d",len(s.ManifestProjects),len(lockfile.Projects))
+	}
 	checkedOut:=make(map[string]lockedProject,len(lockfile.Projects))
-	for _,project:=range lockfile.Projects{checkedOut[project.Path]=project}
+	for _,project:=range lockfile.Projects{
+		if _,exists:=checkedOut[project.Path];exists{return fmt.Errorf("checked-out Android source contains duplicate project path %q",project.Path)}
+		checkedOut[project.Path]=project
+	}
 	for _,expected:=range s.ManifestProjects{
 		actual,ok:=checkedOut[expected.Path]
 		if !ok{return fmt.Errorf("repo sync omitted manifest project %s at %s",expected.Name,expected.Path)}
