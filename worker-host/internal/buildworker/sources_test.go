@@ -1,13 +1,13 @@
 package buildworker
 
 import (
-	"strings"
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
-
-
 
 func TestReadStagedSourceRevisionTracksOverlayHEAD(t *testing.T) {
 	workspace := t.TempDir()
