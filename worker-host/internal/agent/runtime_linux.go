@@ -482,7 +482,7 @@ func (r *LinuxRuntime) verifyCgroupLimits(m runtimeMeta)error{
 func (r *LinuxRuntime) verifyNetworkIsolation(m runtimeMeta)error{
 	cidrs,ok:=r.cfg.EgressPolicies[m.EgressPolicyID];if !ok{return errors.New("VM egress policy is no longer allowlisted")}
 	host,err:=runOutput("/usr/sbin/nft","list","table","inet",m.PolicyTable);if err!=nil{return err}
-	inside,err:=runOutput("/usr/sbin/ip","netns","exec",m.NetNS,"nft","list","table","inet",m.PolicyTable);if err!=nil{return err}
+	inside,err:=runOutput("/usr/sbin/ip","netns","exec",m.NetNS,"nft","list","table","inet","forgeos_guest");if err!=nil{return err}
 	nat,err:=runOutput("/usr/sbin/nft","list","table","ip",m.NATTable);if err!=nil{return err}
 	h,n,z:=string(host),string(inside),string(nat)
 	hostForwardStart:=strings.Index(h,"chain forward");insideForwardStart:=strings.Index(n,"chain forward")
@@ -518,7 +518,7 @@ func unixMinor(dev uint64)uint64{return dev&0xff|(dev>>12)&0xffffff00}
 func verifyNetworkPools()error{
 	out,err:=runOutput("/usr/sbin/ip","-4","route","show","table","all");if err!=nil{return fmt.Errorf("inspect host IPv4 routes: %w",err)}
 	pools:=[]netip.Prefix{netip.MustParsePrefix("10.252.0.0/16"),netip.MustParsePrefix("10.253.0.0/16")}
-	for _,line:=range strings.Split(string(out),"\n"){fields:=strings.Fields(line);owned:=false;for i,token:=range fields{if token=="dev"&&i+1<len(fields)&&strings.HasPrefix(fields[i+1],"fv"){owned=true;break}};if owned{continue};for _,token:=range fields{if p,e:=netip.ParsePrefix(token);e==nil{for _,pool:=range pools{if p.Contains(pool.Addr())||pool.Contains(p.Addr()){return fmt.Errorf("host route %s overlaps reserved Firecracker network pool %s",p,pool)}}};if a,e:=netip.ParseAddr(token);e==nil{for _,pool:=range pools{if pool.Contains(a){return fmt.Errorf("host address %s overlaps reserved Firecracker network pool %s",a,pool)}}}}}
+	for _,line:=range strings.Split(string(out),"\n"){fields:=strings.Fields(line);owned:=false;for i,token:=range fields{if token=="dev"&&i+1<len(fields)&&(strings.HasPrefix(fields[i+1],"fv")||strings.HasPrefix(fields[i+1],"fh")){owned=true;break}};if owned{continue};for _,token:=range fields{if p,e:=netip.ParsePrefix(token);e==nil{for _,pool:=range pools{if p.Contains(pool.Addr())||pool.Contains(p.Addr()){return fmt.Errorf("host route %s overlaps reserved Firecracker network pool %s",p,pool)}}};if a,e:=netip.ParseAddr(token);e==nil{for _,pool:=range pools{if pool.Contains(a){return fmt.Errorf("host address %s overlaps reserved Firecracker network pool %s",a,pool)}}}}}
 	return nil
 }
 
