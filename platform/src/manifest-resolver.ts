@@ -56,6 +56,9 @@ function attrs(value: unknown): XmlRecord {
   return value && typeof value === "object" && !Array.isArray(value) ? value as XmlRecord : {};
 }
 function normalizeFetch(fetch: string, name: string, manifestBaseUrl: string): string {
+  if (!/^[A-Za-z0-9._/-]+$/.test(name) || name.includes("..") || name.includes("//") || name.startsWith("/")) {
+    throw new Error("Manifest project name is not a safe repository-relative path");
+  }
   const base = new URL(fetch, manifestBaseUrl);
   if (base.protocol !== "https:" || base.username || base.password || base.search || base.hash ||
       !["github.com", "android.googlesource.com", "gitlab.com"].includes(base.hostname.toLowerCase())) {
@@ -63,7 +66,7 @@ function normalizeFetch(fetch: string, name: string, manifestBaseUrl: string): s
   }
   const baseUrl = base.toString();
   const joined = new URL(name.replace(/^\/+/, ""), baseUrl.endsWith("/") ? baseUrl : baseUrl + "/");
-  if (joined.protocol !== "https:" || joined.hostname !== base.hostname || joined.pathname.split("/").includes("..")) {
+  if (joined.protocol !== "https:" || joined.hostname !== base.hostname || joined.search || joined.hash || joined.pathname.split("/").includes("..")) {
     throw new Error("Manifest project resolves outside its declared remote");
   }
   return joined.toString().replace(/\/$/, "").replace(/\.git$/, "");
