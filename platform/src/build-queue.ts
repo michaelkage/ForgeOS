@@ -5,6 +5,7 @@ import { pool, query } from "./db.js";
 import { config } from "./config.js";
 import { requireCsrf, requireUser } from "./security.js";
 import { validateRepositoryManifest } from "./manifest.js";
+import { resolveManifestProjects } from "./manifest-resolver.js";
 import { createArtifactDownloadUrl, createArtifactUploadUrl, verifyUploadedArtifact } from "./artifact-storage.js";
 import { signUploadedArtifact } from "./signing-service.js";
 
@@ -149,6 +150,14 @@ export async function registerBuildRoutes(app: FastifyInstance): Promise<void> {
         await client.query("ROLLBACK");
         return reply.code(409).send({ error: "manifest_changed_revalidate_configuration" });
       }
+      let manifestProjects;
+      try {
+        manifestProjects = await resolveManifestProjects(config.MANIFEST_ROOT, row.manifest_path);
+      } catch (error) {
+        request.log.warn({ err: error }, "Unable to resolve every Android manifest project to an immutable commit");
+        await client.query("ROLLBACK");
+        return reply.code(422).send({ error: "manifest_upstream_resolution_failed", message: "One or more upstream manifest projects could not be resolved to immutable commits" });
+      }
       await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [request.user!.id]);
       const existing = await client.query(
         "SELECT id,status,created_at FROM forgeos_build_jobs WHERE configuration_id=$1 AND status IN ('pending','leased')",
@@ -182,6 +191,7 @@ export async function registerBuildRoutes(app: FastifyInstance): Promise<void> {
         },
         device: { id: row.device_id, codename: row.codename, manufacturer: row.manufacturer, model: row.model, architecture: row.architecture },
         manifest: { path: row.manifest_path, branch: row.branch_name, sha256: pinnedManifest.sha256, content: pinnedManifest.content },
+        manifestProjects,
         deviceTree: {
           repositoryUrl: row.repository_url, branch: row.source_branch,
           sourcePath: row.source_path, commitSha: row.verified_commit_sha
