@@ -57,7 +57,7 @@ func TestSchedulerClaimsBuildsAndConfirmsTeardown(t *testing.T){
 			if !first{_,_=w.Write([]byte(`{"job":null}`));return}
 			_ = json.NewEncoder(w).Encode(map[string]any{"job":map[string]any{"id":jobID,"snapshot":snapshot,"snapshotSha256":hex.EncodeToString(digest[:]),"attempts":1,"leaseToken":leaseToken,"leaseExpiresAt":time.Now().Add(3*time.Minute)}})
 		case "/api/internal/guest-bootstrap/issue":
-			_ = json.NewEncoder(w).Encode(map[string]any{"credential":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","jobId":jobID,"attempt":1,"expiresAt":time.Now().Add(3*time.Minute)})
+			_ = json.NewEncoder(w).Encode(map[string]any{"credential":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","jobId":jobID,"attempt":1,"snapshotSha256":hex.EncodeToString(digest[:]),"expiresAt":time.Now().Add(3*time.Minute)})
 		case "/api/internal/build-jobs/"+jobID+"/status":
 			_ = json.NewEncoder(w).Encode(map[string]any{"job":map[string]any{"id":jobID,"status":"succeeded","attempts":1,"workerId":"","leaseExpiresAt":nil}})
 		default:http.Error(w,"unexpected route "+r.URL.Path,404)
