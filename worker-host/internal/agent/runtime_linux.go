@@ -511,36 +511,76 @@ func (r *LinuxRuntime) verifyCgroupLimits(m runtimeMeta)error{
 	return nil
 }
 func (r *LinuxRuntime) verifyNetworkIsolation(m runtimeMeta)error{
-	cidrs,ok:=r.cfg.EgressPolicies[m.EgressPolicyID];if !ok{return errors.New("VM egress policy is no longer allowlisted")}
 	host,err:=runOutput("/usr/sbin/nft","list","table","inet",m.PolicyTable);if err!=nil{return err}
-	inside,err:=runOutput("/usr/sbin/ip","netns","exec",m.NetNS,"nft","list","table","inet","forgeos_guest");if err!=nil{return err}
+	inside,err:=runOutput("/usr/sbin/ip","netns","exec",m.NetNS,"/usr/sbin/nft","list","table","inet","forgeos_guest");if err!=nil{return err}
 	nat,err:=runOutput("/usr/sbin/nft","list","table","ip",m.NATTable);if err!=nil{return err}
-	h,n,z:=string(host),string(inside),string(nat)
-	hostForwardStart:=strings.Index(h,"chain forward");insideForwardStart:=strings.Index(n,"chain forward")
-	if hostForwardStart<0||insideForwardStart<0{return errors.New("VM firewall forward chains are missing")}
-	hostInput,hostForward:=h[:hostForwardStart],h[hostForwardStart:]
-	insideInput,insideForward:=n[:insideForwardStart],n[insideForwardStart:]
-	if !strings.Contains(hostInput,fmt.Sprintf("iifname \"%s\" drop",m.HostVeth)){return errors.New("host input firewall does not isolate the VM interface")}
-	if !strings.Contains(insideInput,fmt.Sprintf("iifname \"%s\" drop",m.Tap)){return errors.New("guest namespace input firewall does not isolate the TAP interface")}
-	if !strings.Contains(insideForward,"policy drop"){return errors.New("guest namespace forwarding is not default-deny")}
-	hostDrop:=strings.Index(hostForward,fmt.Sprintf("iifname \"%s\" drop",m.HostVeth))
-	insideDrop:=strings.Index(insideForward,fmt.Sprintf("iifname \"%s\" drop",m.Tap))
-	if hostDrop<0||insideDrop<0{return errors.New("VM forwarding default-deny rules are missing")}
-	if !strings.Contains(hostForward,fmt.Sprintf("oifname \"%s\" ct state established,related accept",m.HostVeth))||!strings.Contains(insideForward,fmt.Sprintf("oifname \"%s\" ct state established,related accept",m.Tap)){return errors.New("VM established-flow return rules are missing")}
-	for _,cidr:=range cidrs{
-		hostRule:=fmt.Sprintf("iifname \"%s\" ip daddr %s tcp dport 443 accept",m.HostVeth,cidr)
-		insideRule:=fmt.Sprintf("iifname \"%s\" oifname \"%s\" ip daddr %s tcp dport 443 accept",m.Tap,m.GuestVeth,cidr)
-		hi,ii:=strings.Index(hostForward,hostRule),strings.Index(insideForward,insideRule)
-		if hi<0||hi>hostDrop||ii<0||ii>insideDrop{return fmt.Errorf("HTTPS egress rule for %s is missing or ordered after default deny",cidr)}
+	h,i,n:=string(host),string(inside),string(nat)
+	hostInput,ok:=nftChain(h,"input");if !ok{return errors.New("host input firewall chain is missing")}
+	hostForward,ok:=nftChain(h,"forward");if !ok{return errors.New("host forward firewall chain is missing")}
+	insideInput,ok:=nftChain(i,"input");if !ok{return errors.New("guest namespace input firewall chain is missing")}
+	insideForward,ok:=nftChain(i,"forward");if !ok{return errors.New("guest namespace forward firewall chain is missing")}
+	if strings.Count(h,"chain ")!=2||strings.Count(i,"chain ")!=2||strings.Count(n,"chain ")!=1{return errors.New("unexpected firewall chain added to a ForgeOS-owned table")}
+	if !strings.Contains(hostInput,"policy accept")||!strings.Contains(hostForward,"policy accept")||!strings.Contains(insideInput,"policy accept")||!strings.Contains(insideForward,"policy drop"){return errors.New("firewall chain default policies changed")}
+	hostDrop:=fmt.Sprintf("iifname \"%s\" drop",m.HostVeth)
+	insideDrop:=fmt.Sprintf("iifname \"%s\" drop",m.Tap)
+	if !strings.Contains(hostInput,hostDrop)||!strings.Contains(hostForward,hostDrop)||!strings.Contains(insideInput,insideDrop)||!strings.Contains(insideForward,insideDrop){return errors.New("firewall namespace boundary drop rule is missing")}
+	hostExpected:=make([][]string,0,len(m.EgressCIDRs)+2*len(r.cfg.DNSResolvers)+1)
+	insideExpected:=make([][]string,0,len(m.EgressCIDRs)+2*len(r.cfg.DNSResolvers)+1)
+	for _,cidr:=range m.EgressCIDRs{
+		hostExpected=append(hostExpected,[]string{fmt.Sprintf("iifname \"%s\"",m.HostVeth),`oifname != "lo"`,"ip saddr "+m.GuestIP,"ip daddr "+cidr,"tcp dport 443"})
+		insideExpected=append(insideExpected,[]string{fmt.Sprintf("iifname \"%s\"",m.Tap),fmt.Sprintf("oifname \"%s\"",m.GuestVeth),"ip saddr "+m.GuestIP,"ip daddr "+cidr,"tcp dport 443"})
 	}
-	for _,dns:=range r.cfg.DNSResolvers{for _,proto:=range []string{"udp","tcp"}{
-		hostRule:=fmt.Sprintf("iifname \"%s\" ip daddr %s %s dport 53 accept",m.HostVeth,dns,proto)
-		insideRule:=fmt.Sprintf("iifname \"%s\" oifname \"%s\" ip daddr %s %s dport 53 accept",m.Tap,m.GuestVeth,dns,proto)
-		hi,ii:=strings.Index(hostForward,hostRule),strings.Index(insideForward,insideRule)
-		if hi<0||hi>hostDrop||ii<0||ii>insideDrop{return fmt.Errorf("DNS egress rule for %s is missing or ordered after default deny",dns)}
-	}}
-	if !strings.Contains(z,fmt.Sprintf("ip saddr %s masquerade",m.NetworkCIDR)){return errors.New("VM source NAT rule is missing")}
+	for _,resolver:=range r.cfg.DNSResolvers{
+		hostExpected=append(hostExpected,[]string{fmt.Sprintf("iifname \"%s\"",m.HostVeth),`oifname != "lo"`,"ip saddr "+m.GuestIP,"ip daddr "+resolver,"udp dport 53"})
+		hostExpected=append(hostExpected,[]string{fmt.Sprintf("iifname \"%s\"",m.HostVeth),`oifname != "lo"`,"ip saddr "+m.GuestIP,"ip daddr "+resolver,"tcp dport 53"})
+		insideExpected=append(insideExpected,[]string{fmt.Sprintf("iifname \"%s\"",m.Tap),fmt.Sprintf("oifname \"%s\"",m.GuestVeth),"ip saddr "+m.GuestIP,"ip daddr "+resolver,"udp dport 53"})
+		insideExpected=append(insideExpected,[]string{fmt.Sprintf("iifname \"%s\"",m.Tap),fmt.Sprintf("oifname \"%s\"",m.GuestVeth),"ip saddr "+m.GuestIP,"ip daddr "+resolver,"tcp dport 53"})
+	}
+	hostExpected=append(hostExpected,[]string{fmt.Sprintf("oifname \"%s\"",m.HostVeth),"ct state established,related"})
+	insideExpected=append(insideExpected,[]string{fmt.Sprintf("iifname \"%s\"",m.GuestVeth),fmt.Sprintf("oifname \"%s\"",m.Tap),"ct state established,related"})
+	if err:=verifyExactAcceptRules(hostForward,hostExpected);err!=nil{return fmt.Errorf("host egress firewall drift: %w",err)}
+	if err:=verifyExactAcceptRules(insideForward,insideExpected);err!=nil{return fmt.Errorf("guest egress firewall drift: %w",err)}
+	if len(extractAcceptRules(hostInput))!=0||len(extractAcceptRules(insideInput))!=0{return errors.New("firewall input chain contains an unexpected accept rule")}
+	if strings.Index(hostForward,hostDrop)<lastRuleIndex(hostForward," accept"){return errors.New("host forwarding drop rule does not follow all allowlisted rules")}
+	if !strings.Contains(n,"ip saddr "+m.NetworkCIDR+" masquerade")||strings.Count(n,"masquerade")!=1{return errors.New("NAT table does not contain exactly the per-VM source masquerade rule")}
+	hostForwarding,err:=os.ReadFile("/proc/sys/net/ipv4/ip_forward");if err!=nil||strings.TrimSpace(string(hostForwarding))!="1"{return errors.New("host IPv4 forwarding is not enabled")}
+	namespaceForwarding,err:=runOutput("/usr/sbin/ip","netns","exec",m.NetNS,"/usr/sbin/sysctl","-n","net.ipv4.ip_forward");if err!=nil||strings.TrimSpace(string(namespaceForwarding))!="1"{return errors.New("guest namespace IPv4 forwarding is not enabled")}
 	return nil
+}
+
+func nftChain(table,name string)(string,bool){
+	marker:="chain "+name+" {"
+	start:=strings.Index(table,marker);if start<0{return "",false}
+	end:=strings.Index(table[start:],"}");if end<0{return "",false}
+	return table[start:start+end+1],true
+}
+func extractAcceptRules(chain string)[]string{
+	var rules []string
+	for _,line:=range strings.Split(chain,"\n"){
+		line=strings.TrimSpace(line)
+		if strings.Contains(line," accept")&&!strings.Contains(line,"policy "){rules=append(rules,line)}
+	}
+	return rules
+}
+func verifyExactAcceptRules(chain string,expected [][]string)error{
+	actual:=extractAcceptRules(chain)
+	if len(actual)!=len(expected){return fmt.Errorf("expected %d accept rules, found %d",len(expected),len(actual))}
+	matched:=make([]bool,len(expected))
+	for _,rule:=range actual{
+		found:=false
+		for i,parts:=range expected{
+			if matched[i]{continue}
+			ok:=true
+			for _,part:=range parts{if !strings.Contains(rule,part){ok=false;break}}
+			if ok{matched[i]=true;found=true;break}
+		}
+		if !found{return fmt.Errorf("unexpected accept rule: %s",rule)}
+	}
+	return nil
+}
+func lastRuleIndex(chain,needle string)int{
+	last:=-1;offset:=0
+	for{idx:=strings.Index(chain[offset:],needle);if idx<0{return last};last=offset+idx;offset=last+len(needle)}
 }
 
 func unixMajor(dev uint64)uint64{return (dev>>8)&0xfff|(dev>>32)&0xfffff000}
