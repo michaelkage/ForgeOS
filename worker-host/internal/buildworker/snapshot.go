@@ -128,7 +128,7 @@ func ParseSnapshot(raw []byte, expected string) (Snapshot,error) {
 	manifestBytes:=0
 	previousManifestPath:=""
 	for _,file:=range s.ManifestFiles{
-		if !safeRelativePath(file.Path)||file.Path==""||!digestPattern.MatchString(file.SHA256)||len(file.Content)==0{return s,errors.New("immutable manifest file identity is invalid")}
+		if !safeRelativePath(file.Path)||file.Path==""||(file.Path!="default.xml"&&file.Path!="snippets/crdroid.xml"&&file.Path!="snippets/lineage.xml")||!digestPattern.MatchString(file.SHA256)||len(file.Content)==0{return s,errors.New("immutable manifest file identity is invalid")}
 		if previousManifestPath!=""&&previousManifestPath>=file.Path{return s,errors.New("manifest files must be unique and sorted by path")}
 		previousManifestPath=file.Path
 		manifestBytes+=len(file.Content)
@@ -141,6 +141,7 @@ func ParseSnapshot(raw []byte, expected string) (Snapshot,error) {
 		}
 	}
 	if !manifestRootFound{return s,errors.New("manifest file snapshot omits the selected root manifest")}
+	if err:=validateManifestFileGraph(s.Manifest.Path,s.ManifestFiles);err!=nil{return s,err}
 	if len(s.ManifestProjects)==0||len(s.ManifestProjects)>2000{return s,errors.New("manifest project lock must contain between 1 and 2000 projects")}
 	previousPath:=""
 	for _,project:=range s.ManifestProjects{
