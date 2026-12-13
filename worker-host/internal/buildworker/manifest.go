@@ -36,7 +36,7 @@ func normalizeRepoURL(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil { return "" }
 	u.Path = strings.TrimSuffix(path.Clean(u.Path), ".git")
-	return strings.TrimRight(u.String(), "/")
+	return strings.ToLower(strings.TrimRight(u.String(), "/"))
 }
 
 func snapshotSources(s Snapshot) []pinnedSource {
