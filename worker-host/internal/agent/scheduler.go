@@ -54,6 +54,7 @@ type schedulerStatusResponse struct { Job schedulerJobStatus `json:"job"` }
 
 func NewScheduler(server *Server,cfg SchedulerConfig,workerToken string)(*Scheduler,error){
 	if server==nil||len(workerToken)<32{return nil,errors.New("scheduler server and platform worker token are required")}
+	if _,ok:=server.cfg.Runtime.(interface{Bootstrap(string,string)error});!ok{return nil,errors.New("scheduler runtime must support deferred guest bootstrap")}
 	api,err:=url.Parse(cfg.PlatformAPIBaseURL)
 	if err!=nil||api.Scheme!="https"||api.Host==""||api.User!=nil||(api.Path!=""&&api.Path!="/")||api.RawQuery!=""||api.Fragment!=""{return nil,errors.New("scheduler platform URL must be credential-free HTTPS")}
 	if !workerPattern.MatchString(cfg.WorkerID)||!workerPattern.MatchString(cfg.EgressPolicyID){return nil,errors.New("scheduler worker and egress policy IDs are invalid")}
@@ -127,7 +128,6 @@ func (s *Scheduler) runJob(ctx context.Context,job claimedJob){
 		if heartbeatErr!=nil{fail("worker_lease_lost","The platform lease could not be renewed during VM provisioning.");return}
 		fail("host_provisioning_failed","The isolated Firecracker worker could not be provisioned.");return
 	}
-	select{case heartbeatErr:=<-heartbeatDone:if heartbeatErr!=nil{s.terminateUntilStopped(instance.InstanceID);fail("worker_lease_lost","The platform lease could not be renewed during VM provisioning.");return};default:}
 	credential,err:=s.issueCredential(leaseCtx,job)
 	if err!=nil{
 		heartbeatErr:=stopAndReadHeartbeat()
