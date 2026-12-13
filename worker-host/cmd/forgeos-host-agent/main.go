@@ -45,6 +45,7 @@ func run()error{
 	runtime,err:=agent.NewLinuxRuntime(linuxConfig);if err!=nil{return err}
 	if err:=runtime.Recover();err!=nil{return fmt.Errorf("fail-closed recovery of previous VMs: %w",err)}
 	server,err:=agent.NewServer(agent.Config{BearerToken:token,SigningKey:privateKey,StateDir:linuxConfig.StateDir,Runtime:runtime});if err!=nil{return err}
+	if err:=server.ReconcileRecoveredInstances();err!=nil{return fmt.Errorf("reconcile persisted host-agent instance records: %w",err)}
 	cert:=os.Getenv("HOST_AGENT_TLS_CERT");key:=os.Getenv("HOST_AGENT_TLS_KEY")
 	if cert==""||key==""{return errors.New("HOST_AGENT_TLS_CERT and HOST_AGENT_TLS_KEY are required")}
 	certData,err:=readRootOwned(cert,1<<20);if err!=nil{return err};keyData,err:=readRootOwned(key,1<<20);if err!=nil{return err};pair,err:=tls.X509KeyPair(certData,keyData);if err!=nil{return fmt.Errorf("load host-agent TLS identity: %w",err)}
