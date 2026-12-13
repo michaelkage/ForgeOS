@@ -64,6 +64,7 @@ type LinuxRuntime struct {
 type runtimeMeta struct {
 	Resources Resources `json:"resources"`
 	EgressPolicyID string `json:"egressPolicyId"`
+	EgressCIDRs []string `json:"egressCidrs"`
 	JobID string `json:"jobId"`
 	Attempt int `json:"attempt"`
 	WorkerID string `json:"workerId"`
