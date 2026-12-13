@@ -54,8 +54,8 @@ export async function registerGuestBootstrapRoutes(app: FastifyInstance): Promis
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
-      const leased = await client.query<{ attempts: number }>(
-        `SELECT attempts FROM forgeos_build_jobs
+      const leased = await client.query<{ attempts: number; snapshot_sha256: string }>(
+        `SELECT attempts,snapshot_sha256 FROM forgeos_build_jobs
          WHERE id=$1 AND status='leased' AND worker_id=$2 AND lease_token=$3
            AND lease_expires_at > now()
          FOR UPDATE`,
@@ -70,20 +70,27 @@ export async function registerGuestBootstrapRoutes(app: FastifyInstance): Promis
       const inserted = await client.query<{ expires_at: Date }>(
         `INSERT INTO forgeos_guest_bootstrap_credentials
            (build_job_id,attempt,worker_id,credential_sha256,expires_at)
-         VALUES($1,$2,$3,$4,now()+interval '90 seconds')
+         VALUES($1,$2,$3,$4,now()+interval '3 minutes')
          ON CONFLICT (build_job_id,attempt) DO UPDATE
            SET worker_id=EXCLUDED.worker_id,
                credential_sha256=EXCLUDED.credential_sha256,
                expires_at=EXCLUDED.expires_at,
                created_at=now()
+         WHERE forgeos_guest_bootstrap_credentials.redeemed_at IS NULL
+           AND forgeos_guest_bootstrap_credentials.expires_at <= now()
          RETURNING expires_at`,
         [jobId, attempt, workerId, generated.sha256]
       );
+      if (!inserted.rowCount) {
+        await client.query("ROLLBACK");
+        return reply.code(409).send({ error: "guest_bootstrap_credential_unavailable" });
+      }
       await client.query("COMMIT");
       return reply.code(201).send({
         credential: generated.credential,
         jobId,
         attempt,
+        snapshotSha256: leased.rows[0]!.snapshot_sha256,
         expiresAt: inserted.rows[0]!.expires_at
       });
     } catch (error) {
@@ -95,8 +102,8 @@ export async function registerGuestBootstrapRoutes(app: FastifyInstance): Promis
     }
   });
 
-  // The guest presents the credential as a bearer token. Redemption atomically
-  // deletes it, so concurrent/replayed requests can produce at most one success.
+  // The guest presents the credential as a bearer token. Redemption atomically marks
+  // it consumed, so neither concurrent requests nor later re-issuance can reuse it.
   app.post("/api/internal/guest-bootstrap/redeem", {
     config: { rateLimit: { max: 10, timeWindow: "1 minute" } }
   }, async (request, reply) => {
@@ -110,8 +117,8 @@ export async function registerGuestBootstrapRoutes(app: FastifyInstance): Promis
     try {
       await client.query("BEGIN");
       const consumed = await client.query<{ build_job_id: string; attempt: number; worker_id: string }>(
-        `DELETE FROM forgeos_guest_bootstrap_credentials
-         WHERE credential_sha256=$1 AND expires_at > now()
+        `UPDATE forgeos_guest_bootstrap_credentials SET redeemed_at=now()
+         WHERE credential_sha256=$1 AND expires_at > now() AND redeemed_at IS NULL
          RETURNING build_job_id,attempt,worker_id`,
         [digest]
       );
