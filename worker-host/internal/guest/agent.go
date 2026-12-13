@@ -10,11 +10,12 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/pem"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,11 +26,13 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
-var uuidRE=regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
-var credentialRE=regexp.MustCompile(`^[A-Za-z0-9_-]{40,64}$`)
-var digestRE=regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+var uuidRE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+var credentialRE = regexp.MustCompile(`^[A-Za-z0-9_-]{40,64}$`)
+var digestRE = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+var snapshotDigestRE = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 type BootstrapPayload struct {
 	SchemaVersion int `json:"schemaVersion"`
@@ -77,12 +80,36 @@ func canonicalValue(v any)([]byte,error){
 	case map[string]any:
 		keys:=make([]string,0,len(x));for k:=range x{keys=append(keys,k)}
 		sortStrings(keys);var b bytes.Buffer;b.WriteByte('{')
-		for i,k:=range keys{if i>0{b.WriteByte(',')};kb,_:=json.Marshal(k);vb,e:=canonicalValue(x[k]);if e!=nil{return nil,e};b.Write(kb);b.WriteByte(':');b.Write(vb)}
+		for i,k:=range keys{if i>0{b.WriteByte(',')};b.Write(appendJSONString(nil,k));vb,e:=canonicalValue(x[k]);if e!=nil{return nil,e};b.WriteByte(':');b.Write(vb)}
 		b.WriteByte('}');return b.Bytes(),nil
 	case []any:
 		var b bytes.Buffer;b.WriteByte('[');for i,a:=range x{if i>0{b.WriteByte(',')};z,e:=canonicalValue(a);if e!=nil{return nil,e};b.Write(z)};b.WriteByte(']');return b.Bytes(),nil
+	case string:
+		return appendJSONString(nil,x),nil
+	case json.Number:
+		n,err:=strconv.ParseFloat(string(x),64);if err!=nil||math.IsNaN(n)||math.IsInf(n,0){return nil,errors.New("invalid JSON number in canonical snapshot")}
+		if n==0{return []byte("0"),nil}
+		if math.Trunc(n)==n&&math.Abs(n)<1e21{return []byte(strconv.FormatFloat(n,'f',0,64)),nil}
+		return []byte(strconv.FormatFloat(n,'f',-1,64)),nil
 	default:return json.Marshal(v)
 	}
+}
+func appendJSONString(dst []byte,value string)[]byte{
+	dst=append(dst,'"')
+	for _,r:=range value{
+		switch r{
+		case '"':dst=append(dst,'\\','"')
+		case '\\':dst=append(dst,'\\','\\')
+		case '\b':dst=append(dst,'\\','b')
+		case '\f':dst=append(dst,'\\','f')
+		case '\n':dst=append(dst,'\\','n')
+		case '\r':dst=append(dst,'\\','r')
+		case '\t':dst=append(dst,'\\','t')
+		default:
+			if r<0x20{const digits="0123456789abcdef";dst=append(dst,'\\','u','0','0',digits[byte(r)>>4],digits[byte(r)&15])}else{dst=utf8.AppendRune(dst,r)}
+		}
+	}
+	return append(dst,'"')
 }
 func sortStrings(a []string){for i:=1;i<len(a);i++{for j:=i;j>0&&a[j]<a[j-1];j--{a[j],a[j-1]=a[j-1],a[j]}}}
 
@@ -113,7 +140,7 @@ func Run(ctx context.Context,cfg Config)error{
 	if job.JobID!=verified.Payload.JobID||job.Attempt!=verified.Payload.Attempt||job.WorkerID!=verified.Payload.WorkerID||!workerIDValid(job.WorkerID)||!uuidRE.MatchString(job.LeaseToken){return errors.New("redeemed job does not match signed bootstrap identity")}
 	snapshot,err:=canonicalRaw(job.Snapshot);if err!=nil{return err}
 	sum:=sha256.Sum256(snapshot)
-	if "sha256:"+hex.EncodeToString(sum[:])!=job.SnapshotSHA256{return errors.New("immutable build snapshot digest mismatch")}
+	if !snapshotDigestRE.MatchString(job.SnapshotSHA256)||hex.EncodeToString(sum[:])!=job.SnapshotSHA256{return errors.New("immutable build snapshot digest mismatch")}
 	workerCgroup,err:=setupGuestProcessCgroup(verified.Payload.Resources.ProcessLimit);if err!=nil{return err}
 	if err:=os.MkdirAll("/workspace",0700);err!=nil{return err}
 	mount:=exec.Command("mount","-t","ext4","-o","nodev,nosuid","/dev/vdb","/workspace");mount.Stdout=io.Discard;mount.Stderr=io.Discard
@@ -129,7 +156,7 @@ func Run(ctx context.Context,cfg Config)error{
 	heartbeatDone:=make(chan error,1)
 	go heartbeatLoop(runCtx,verified.API,job,cancel,heartbeatDone)
 	self,err:=os.Executable();if err!=nil{return err}
-	cmdArgs:=[]string{"--worker-child",workerCgroup,cfg.WorkerPath,"--snapshot",snapshotPath,"--snapshot-sha256",job.SnapshotSHA256,"--artifact",cfg.ArtifactPath,"--timeout-seconds",strconv.Itoa(verified.Payload.Resources.WallTimeSeconds)}
+	cmdArgs:=[]string{"--worker-child",workerCgroup,cfg.WorkerPath,"--snapshot",snapshotPath,"--artifact",cfg.ArtifactPath}
 	cmd:=exec.CommandContext(runCtx,self,cmdArgs...)
 	cmd.Dir=workspace
 	cmd.Env=[]string{"PATH=/usr/local/bin:/usr/bin:/bin","HOME="+workspace,"TMPDIR=/tmp","FORGEOS_JOB_ID="+job.JobID,"FORGEOS_JOB_ATTEMPT="+strconv.Itoa(job.Attempt)}
