@@ -2,7 +2,7 @@ package buildworker
 
 import (
 	"encoding/xml"
-		"testing"
+	"testing"
 )
 
 func TestPinManifestUsesImmutableSourceCommit(t *testing.T){
@@ -20,4 +20,38 @@ func TestPinManifestRejectsUnreferencedPinnedRepository(t *testing.T){
 	manifest:=`<manifest><remote name="github" fetch="https://github.com/"/><default remote="github"/><project name="LineageOS/android_device_test_device" path="device/test/device"/></manifest>`
 	_,external,err:=pinManifest(manifest,s);if err!=nil{t.Fatal(err)}
 	if len(external)!=1||external[0].URL!=s.DeviceTree.RepositoryURL{t.Fatalf("expected external source checkout, got %#v",external)}
+}
+
+func TestPinManifestPinsEveryEnqueueTimeManifestProject(t *testing.T) {
+	s := Snapshot{}
+	s.ManifestProjects = []manifestProjectLock{
+		{Path: "build/make", Name: "LineageOS/android_build", RepositoryURL: "https://github.com/LineageOS/android_build", Revision: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+		{Path: "frameworks/base", Name: "LineageOS/android_frameworks_base", RepositoryURL: "https://github.com/LineageOS/android_frameworks_base", Revision: "cccccccccccccccccccccccccccccccccccccccc"},
+	}
+	manifest := `<manifest><remote name="github" fetch="https://github.com/"/><default remote="github" revision="lineage-24.0"/><project name="LineageOS/android_build" path="build/make"/></manifest>`
+	got, external, err := pinManifest(manifest, s)
+	if err != nil { t.Fatal(err) }
+	if len(external) != 0 { t.Fatalf("unexpected external sources: %#v", external) }
+	var decoded struct {
+		Projects []struct {
+			Name string `xml:"name,attr"`
+			Path string `xml:"path,attr"`
+			Revision string `xml:"revision,attr"`
+		} `xml:"extend-project"`
+	}
+	if err := xml.Unmarshal(got, &decoded); err != nil { t.Fatal(err) }
+	if len(decoded.Projects) != 2 { t.Fatalf("expected two immutable project pins, got %d: %s", len(decoded.Projects), got) }
+	if decoded.Projects[0].Revision != s.ManifestProjects[0].Revision || decoded.Projects[1].Revision != s.ManifestProjects[1].Revision {
+		t.Fatalf("manifest revisions were not pinned: %s", got)
+	}
+}
+
+func TestVerifyManifestProjectLockfileRejectsCheckoutDrift(t *testing.T) {
+	s := Snapshot{}
+	s.ManifestProjects = []manifestProjectLock{{Path: "frameworks/base", Name: "LineageOS/android_frameworks_base", RepositoryURL: "https://github.com/LineageOS/android_frameworks_base", Revision: "cccccccccccccccccccccccccccccccccccccccc"}}
+	valid := sourceLockfile{SchemaVersion: 1, Projects: []lockedProject{{Path: "frameworks/base", Name: "LineageOS/android_frameworks_base", Revision: s.ManifestProjects[0].Revision}}}
+	if err := verifyManifestProjectLockfile(valid, s); err != nil { t.Fatalf("valid immutable checkout rejected: %v", err) }
+	valid.Projects[0].Revision = "dddddddddddddddddddddddddddddddddddddddd"
+	if err := verifyManifestProjectLockfile(valid, s); err == nil { t.Fatal("expected upstream revision drift rejection") }
+	if err := verifyManifestProjectLockfile(sourceLockfile{}, s); err == nil { t.Fatal("expected missing manifest project rejection") }
 }
