@@ -150,13 +150,36 @@ export async function registerBuildRoutes(app: FastifyInstance): Promise<void> {
         await client.query("ROLLBACK");
         return reply.code(409).send({ error: "manifest_changed_revalidate_configuration" });
       }
+      await client.query("COMMIT");
       let manifestProjects: Awaited<ReturnType<typeof resolveManifestProjects>>;
       try {
         manifestProjects = await resolveManifestProjects(config.MANIFEST_ROOT, row.manifest_path);
       } catch (error) {
         request.log.warn({ err: error }, "Unable to resolve every Android manifest project to an immutable commit");
-        await client.query("ROLLBACK");
         return reply.code(422).send({ error: "manifest_upstream_resolution_failed", message: "One or more upstream manifest projects could not be resolved to immutable commits" });
+      }
+      await client.query("BEGIN");
+      const refreshed = await client.query(
+        `SELECT c.updated_at,s.verified_commit_sha,b.manifest_path,b.branch_name
+         FROM forgeos_rom_configurations c
+         JOIN forgeos_devices d ON d.id=c.device_id
+         JOIN forgeos_device_rom_bases b ON b.device_id=d.id AND b.rom_base=c.rom_base
+         JOIN forgeos_device_sources s ON s.device_id=d.id AND s.rom_base=c.rom_base
+           AND s.source_kind='device' AND s.verification_status='verified'
+           AND s.verified_commit_sha=c.validation_report->'deviceTreeSource'->>'commitSha'
+         WHERE c.id=$1 AND c.user_id=$2 AND c.status IN ('validated','queued')
+           AND d.enabled=true AND b.enabled=true
+         ORDER BY s.last_checked_at DESC NULLS LAST LIMIT 1 FOR UPDATE OF c`,
+        [id.data, request.user!.id]
+      );
+      const refreshedRow = refreshed.rows[0];
+      const manifestAfterResolution = await validateRepositoryManifest(config.MANIFEST_ROOT, row.manifest_path);
+      if (!refreshedRow || new Date(refreshedRow.updated_at).getTime() !== new Date(row.updated_at).getTime() ||
+          refreshedRow.verified_commit_sha !== row.verified_commit_sha ||
+          refreshedRow.manifest_path !== row.manifest_path || refreshedRow.branch_name !== row.branch_name ||
+          !manifestAfterResolution.ok || manifestAfterResolution.sha256 !== validatedManifestSha) {
+        await client.query("ROLLBACK");
+        return reply.code(409).send({ error: "configuration_changed_during_manifest_resolution", message: "Configuration or manifest changed while upstream revisions were being resolved; validate and retry" });
       }
       await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [request.user!.id]);
       const existing = await client.query(
