@@ -16,7 +16,8 @@ import (
 )
 
 type fakeRuntime struct{mu sync.Mutex;states map[string]string;profiles map[string]IsolationProfile;provisions int}
-func(f *fakeRuntime)Provision(req ProvisionRequest,id string)error{f.mu.Lock();defer f.mu.Unlock();f.provisions++;f.states[id]="running";f.profiles[id]=IsolationProfile{FirecrackerMicroVM:true,DedicatedKernel:true,Jailer:true,NonRootVMM:true,NoHostMounts:true,NoContainerSocket:true,NoHostPIDNamespace:true,EncryptedEphemeralDisk:true,HardCPULimit:true,HardMemoryLimit:true,HardDiskLimit:true,HardProcessLimit:true,WallTimeLimit:true,EgressFiltering:true,MetadataBlocked:true,DestroyAfterJob:true,EgressPolicyID:req.EgressPolicyID,Resources:req.Resources};return nil}
+func(f *fakeRuntime)Provision(req ProvisionRequest,id string)error{f.mu.Lock();defer f.mu.Unlock();f.provisions++;if req.DeferBootstrap{f.states[id]="prepared"}else{f.states[id]="running"};f.profiles[id]=IsolationProfile{FirecrackerMicroVM:true,DedicatedKernel:true,Jailer:true,NonRootVMM:true,NoHostMounts:true,NoContainerSocket:true,NoHostPIDNamespace:true,EncryptedEphemeralDisk:true,HardCPULimit:true,HardMemoryLimit:true,HardDiskLimit:true,HardProcessLimit:true,WallTimeLimit:true,EgressFiltering:true,MetadataBlocked:true,DestroyAfterJob:true,EgressPolicyID:req.EgressPolicyID,Resources:req.Resources};return nil}
+func(f *fakeRuntime)Bootstrap(id,credential string)error{f.mu.Lock();defer f.mu.Unlock();if credential==""||f.states[id]!="prepared"{return errors.New("invalid deferred bootstrap")};f.states[id]="running";return nil}
 func(f *fakeRuntime)Inspect(id string)(string,error){f.mu.Lock();defer f.mu.Unlock();return f.states[id],nil}
 func(f *fakeRuntime)Terminate(id string)error{f.mu.Lock();defer f.mu.Unlock();f.states[id]="stopped";return nil}
 func(f *fakeRuntime)Evidence(id string)(IsolationProfile,error){f.mu.Lock();defer f.mu.Unlock();return f.profiles[id],nil}
