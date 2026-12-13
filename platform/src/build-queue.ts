@@ -176,10 +176,12 @@ export async function registerBuildRoutes(app: FastifyInstance): Promise<void> {
       );
       const refreshedRow = refreshed.rows[0];
       const manifestAfterResolution = await validateRepositoryManifest(config.MANIFEST_ROOT, row.manifest_path);
+      const manifestFilesAfterResolution = await readManifestFiles(config.MANIFEST_ROOT, row.manifest_path);
       if (!refreshedRow || new Date(refreshedRow.updated_at).getTime() !== new Date(row.updated_at).getTime() ||
           refreshedRow.verified_commit_sha !== row.verified_commit_sha ||
           refreshedRow.manifest_path !== row.manifest_path || refreshedRow.branch_name !== row.branch_name ||
-          !manifestAfterResolution.ok || manifestAfterResolution.sha256 !== validatedManifestSha) {
+          !manifestAfterResolution.ok || manifestAfterResolution.sha256 !== validatedManifestSha ||
+          canonicalJson(manifestFilesAfterResolution) !== canonicalJson(manifestFiles)) {
         await client.query("ROLLBACK");
         return reply.code(409).send({ error: "configuration_changed_during_manifest_resolution", message: "Configuration or manifest changed while upstream revisions were being resolved; validate and retry" });
       }
