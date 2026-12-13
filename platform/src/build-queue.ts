@@ -183,7 +183,7 @@ export async function registerBuildRoutes(app: FastifyInstance): Promise<void> {
          ORDER BY source_kind,rom_base NULLS FIRST,repository_url,branch_name`,
         [row.device_id, row.rom_base]
       );
-      const normalizeRepositoryUrl = (value: string) => value.replace(/\.git$/i, "").replace(/\/$/, "").toLowerCase();
+      const normalizeRepositoryUrl = (value: string) => value.replace(/\/$/, "").replace(/\.git$/i, "").toLowerCase();
       const explicitPins = [
         { repositoryUrl: row.repository_url as string, commitSha: row.verified_commit_sha as string },
         ...sourceInputs.rows.map(source => ({ repositoryUrl: source.repository_url as string, commitSha: source.verified_commit_sha as string }))
