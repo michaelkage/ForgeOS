@@ -63,6 +63,12 @@ type LinuxRuntime struct {
 type runtimeMeta struct {
 	Resources Resources `json:"resources"`
 	EgressPolicyID string `json:"egressPolicyId"`
+	JobID string `json:"jobId"`
+	Attempt int `json:"attempt"`
+	WorkerID string `json:"workerId"`
+	Architecture string `json:"architecture"`
+	ROMBase string `json:"romBase"`
+	ImageDigest string `json:"imageDigest"`
 	ID string `json:"id"`
 	CreatedAt time.Time `json:"createdAt"`
 	Deadline time.Time `json:"deadline"`
@@ -144,15 +150,31 @@ func (r *LinuxRuntime) Provision(req ProvisionRequest,id string) error {
 	if err:=r.setupNetwork(meta,cidrs);err!=nil{return rollback(err)}
 	if err:=r.launchFirecracker(meta,req,kernel);err!=nil{return rollback(err)}
 	pid,err:=r.findFirecrackerPID(meta);if err!=nil{return rollback(err)};meta.FirecrackerPID=pid;if err:=r.writeMeta(meta);err!=nil{return rollback(err)}
-	if err:=r.sendBootstrap(meta,req);err!=nil{return rollback(err)}
-	meta.Phase="running";if err:=r.writeMeta(meta);err!=nil{return rollback(err)}
+	if !req.DeferBootstrap {
+		if err:=r.sendBootstrap(meta,req);err!=nil{return rollback(err)}
+	}
+	if req.DeferBootstrap { meta.Phase="prepared" } else { meta.Phase="running" }
+	if err:=r.writeMeta(meta);err!=nil{return rollback(err)}
 	profile:=IsolationProfile{
 		FirecrackerMicroVM:true,DedicatedKernel:true,Jailer:true,NonRootVMM:true,NoHostMounts:true,
 		NoContainerSocket:true,NoHostPIDNamespace:true,EncryptedEphemeralDisk:true,HardCPULimit:true,
 		HardMemoryLimit:true,HardDiskLimit:true,HardProcessLimit:true,WallTimeLimit:true,EgressFiltering:true,
 		MetadataBlocked:true,DestroyAfterJob:true,EgressPolicyID:req.EgressPolicyID,Resources:req.Resources,
 	}
-	r.evidence[id]=profile
+	if !req.DeferBootstrap { r.evidence[id]=profile }
+	return nil
+}
+
+func (r *LinuxRuntime) Bootstrap(id,credential string)error{
+	r.mu.Lock();defer r.mu.Unlock()
+	if !instancePattern.MatchString(id)||!bootstrapCredentialPattern.MatchString(credential){return errors.New("invalid VM bootstrap identity or credential")}
+	meta,err:=r.readMeta(id);if err!=nil{return err}
+	if meta.Phase=="running" { return nil }
+	if meta.Phase!="prepared" { return errors.New("VM is not prepared for guest bootstrap") }
+	req:=ProvisionRequest{JobID:meta.JobID,Attempt:meta.Attempt,WorkerID:meta.WorkerID,Architecture:meta.Architecture,ROMBase:meta.ROMBase,ImageDigest:meta.ImageDigest,Resources:meta.Resources,EgressPolicyID:meta.EgressPolicyID,BootstrapCredential:credential}
+	if err:=r.sendBootstrap(meta,req);err!=nil{return err}
+	meta.Phase="running"
+	if err:=r.writeMeta(meta);err!=nil{return err}
 	return nil
 }
 
@@ -274,7 +296,7 @@ func (r *LinuxRuntime) makeMeta(req ProvisionRequest,id string)(runtimeMeta,erro
 		vbase:=uint32(0x0afc0000)+uint32(idx*4);vnet:=netip.AddrFrom4([4]byte{byte(vbase>>24),byte(vbase>>16),byte(vbase>>8),byte(vbase)});hostVethIP=vnet.Next();guestVethIP=hostVethIP.Next();found=true;break}
 	if !found{return runtimeMeta{},errors.New("no free per-VM network range remains")}
 	short:=hex.EncodeToString(sum[:6]);jailDir:=filepath.Join(r.cfg.ChrootBase,"firecracker",id)
-	return runtimeMeta{ID:id,CreatedAt:time.Now().UTC(),Deadline:time.Now().Add(time.Duration(req.Resources.WallTimeSeconds)*time.Second).UTC(),UID:uid,GID:gid,Tap:"ft"+short[:11],GuestIP:guest.String(),GatewayIP:gateway.String(),NetworkCIDR:network.String(),NetNS:"fn"+short[:11],HostVeth:"fh"+short[:11],GuestVeth:"fv"+short[:11],HostVethIP:hostVethIP.String(),GuestVethIP:guestVethIP.String(),Mapper:"fg"+short,PolicyTable:"forgeos_"+short,NATTable:"forgeos_nat_"+short,CgroupPath:filepath.Join("/sys/fs/cgroup",r.cfg.CgroupParent,id),JailDir:jailDir,RootDir:filepath.Join(jailDir,"root"),DiskPath:filepath.Join(r.cfg.StateDir,id,"ephemeral.luks"),Resources:req.Resources,EgressPolicyID:req.EgressPolicyID},nil
+	return runtimeMeta{ID:id,JobID:req.JobID,Attempt:req.Attempt,WorkerID:req.WorkerID,Architecture:req.Architecture,ROMBase:req.ROMBase,ImageDigest:req.ImageDigest,CreatedAt:time.Now().UTC(),Deadline:time.Now().Add(time.Duration(req.Resources.WallTimeSeconds)*time.Second).UTC(),UID:uid,GID:gid,Tap:"ft"+short[:11],GuestIP:guest.String(),GatewayIP:gateway.String(),NetworkCIDR:network.String(),NetNS:"fn"+short[:11],HostVeth:"fh"+short[:11],GuestVeth:"fv"+short[:11],HostVethIP:hostVethIP.String(),GuestVethIP:guestVethIP.String(),Mapper:"fg"+short,PolicyTable:"forgeos_"+short,NATTable:"forgeos_nat_"+short,CgroupPath:filepath.Join("/sys/fs/cgroup",r.cfg.CgroupParent,id),JailDir:jailDir,RootDir:filepath.Join(jailDir,"root"),DiskPath:filepath.Join(r.cfg.StateDir,id,"ephemeral.luks"),Resources:req.Resources,EgressPolicyID:req.EgressPolicyID},nil
 }
 
 func (r *LinuxRuntime) createCgroup(m runtimeMeta,res Resources)error{
