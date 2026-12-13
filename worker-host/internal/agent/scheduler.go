@@ -114,14 +114,53 @@ func (s *Scheduler) runJob(ctx context.Context,job claimedJob){
 	if err:=json.Unmarshal(job.Snapshot,&snapshot);err!=nil{fail("snapshot_invalid","The claimed build snapshot could not be decoded.");return}
 	architecture,romBase:=snapshot.Device.Architecture,snapshot.Configuration.ROMBase
 	if !contains(s.cfg.Architectures,architecture)||!contains(s.cfg.ROMBases,romBase){fail("worker_capability_mismatch","The claimed job does not match this worker's capabilities.");return}
-	credential,err:=s.issueCredential(ctx,job)
-	if err!=nil{fail("guest_credential_issue_failed","The one-time guest bootstrap credential could not be issued.");return}
-	if credential.JobID!=job.ID||credential.Attempt!=job.Attempts||!bootstrapCredentialPattern.MatchString(credential.Credential)||!credential.ExpiresAt.After(time.Now()){fail("guest_credential_invalid","The platform returned an invalid guest bootstrap credential.");return}
 	requestID,err:=randomUUID();if err!=nil{fail("host_request_id_failed","The host could not create a provisioning request ID.");return}
-	req:=ProvisionRequest{RequestID:requestID,WorkerID:s.cfg.WorkerID,JobID:job.ID,Attempt:job.Attempts,Architecture:architecture,ROMBase:romBase,ImageDigest:s.cfg.ImageDigests[architecture],Resources:s.cfg.Resources,EgressPolicyID:s.cfg.EgressPolicyID,BootstrapCredential:credential.Credential}
+	req:=ProvisionRequest{RequestID:requestID,WorkerID:s.cfg.WorkerID,JobID:job.ID,Attempt:job.Attempts,Architecture:architecture,ROMBase:romBase,ImageDigest:s.cfg.ImageDigests[architecture],Resources:s.cfg.Resources,EgressPolicyID:s.cfg.EgressPolicyID,DeferBootstrap:true}
+	leaseCtx,stopHeartbeat:=context.WithCancel(ctx)
+	heartbeatDone:=make(chan error,1)
+	go func(){err:=s.leaseHeartbeatLoop(leaseCtx,job);heartbeatDone<-err;if err!=nil{stopHeartbeat()}}()
+	stopAndReadHeartbeat:=func()error{stopHeartbeat();return <-heartbeatDone}
 	instance,err:=s.server.ProvisionLocal(req)
-	if err!=nil{if instance.InstanceID!=""{s.terminateUntilStopped(instance.InstanceID)};fail("host_provisioning_failed","The isolated Firecracker worker could not be provisioned.");return}
+	if err!=nil{
+		heartbeatErr:=stopAndReadHeartbeat()
+		if instance.InstanceID!=""{s.terminateUntilStopped(instance.InstanceID)}
+		if heartbeatErr!=nil{fail("worker_lease_lost","The platform lease could not be renewed during VM provisioning.");return}
+		fail("host_provisioning_failed","The isolated Firecracker worker could not be provisioned.");return
+	}
+	select{case heartbeatErr:=<-heartbeatDone:if heartbeatErr!=nil{s.terminateUntilStopped(instance.InstanceID);fail("worker_lease_lost","The platform lease could not be renewed during VM provisioning.");return};default:}
+	credential,err:=s.issueCredential(leaseCtx,job)
+	if err!=nil{
+		heartbeatErr:=stopAndReadHeartbeat()
+		s.terminateUntilStopped(instance.InstanceID)
+		if heartbeatErr!=nil{fail("worker_lease_lost","The platform lease could not be renewed before guest bootstrap.");return}
+		fail("guest_credential_issue_failed","The one-time guest bootstrap credential could not be issued.");return
+	}
+	if credential.JobID!=job.ID||credential.Attempt!=job.Attempts||!bootstrapCredentialPattern.MatchString(credential.Credential)||!credential.ExpiresAt.After(time.Now()){
+		_ = stopAndReadHeartbeat();s.terminateUntilStopped(instance.InstanceID);fail("guest_credential_invalid","The platform returned an invalid guest bootstrap credential.");return
+	}
+	if err:=s.server.BootstrapLocal(instance.InstanceID,credential.Credential);err!=nil{
+		heartbeatErr:=stopAndReadHeartbeat();s.terminateUntilStopped(instance.InstanceID)
+		if heartbeatErr!=nil{fail("worker_lease_lost","The platform lease could not be renewed during guest bootstrap.");return}
+		fail("guest_bootstrap_failed","The isolated guest could not redeem its one-time bootstrap credential.");return
+	}
+	if heartbeatErr:=stopAndReadHeartbeat();heartbeatErr!=nil{
+		s.terminateUntilStopped(instance.InstanceID);fail("worker_lease_lost","The platform lease could not be renewed during guest bootstrap.");return
+	}
 	s.monitorJob(ctx,job,instance)
+}
+
+func (s *Scheduler) leaseHeartbeatLoop(ctx context.Context,job claimedJob)error{
+	interval:=time.Duration(s.cfg.LeaseSeconds/3)*time.Second
+	if interval<5*time.Second{interval=5*time.Second}
+	ticker:=time.NewTicker(interval);defer ticker.Stop()
+	for{
+		select{
+		case <-ctx.Done():return nil
+		case <-ticker.C:
+			body:=map[string]any{"workerId":s.cfg.WorkerID,"leaseToken":job.LeaseToken,"leaseSeconds":s.cfg.LeaseSeconds}
+			if err:=s.request(ctx,http.MethodPost,"/api/internal/build-jobs/"+job.ID+"/heartbeat",job.LeaseToken,body,nil);err!=nil{return err}
+		}
+	}
 }
 
 func (s *Scheduler) issueCredential(ctx context.Context,job claimedJob)(issuedCredential,error){
@@ -133,11 +172,16 @@ func (s *Scheduler) issueCredential(ctx context.Context,job claimedJob)(issuedCr
 
 func (s *Scheduler) monitorJob(ctx context.Context,job claimedJob,instance Instance){
 	ticker:=time.NewTicker(5*time.Second);defer ticker.Stop()
+	statusErrors:=0
 	for{
 		if ctx.Err()!=nil{s.terminateUntilStopped(instance.InstanceID);return}
-		if !job.LeaseExpiresAt.IsZero()&&time.Now().After(job.LeaseExpiresAt){s.terminateUntilStopped(instance.InstanceID);return}
 		status,err:=s.jobStatus(ctx,job.ID)
-		if err!=nil{log.Printf("ForgeOS scheduler status check failed for job %s: %v",job.ID,err)}else{
+		if err!=nil{
+			statusErrors++
+			log.Printf("ForgeOS scheduler status check failed for job %s: %v",job.ID,err)
+			if statusErrors>=3{s.terminateUntilStopped(instance.InstanceID);return}
+		}else{
+			statusErrors=0
 			if status.Job.Status!="leased"||status.Job.WorkerID!=s.cfg.WorkerID||status.Job.Attempts!=job.Attempts{
 				s.terminateUntilStopped(instance.InstanceID);return
 			}
