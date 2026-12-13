@@ -26,7 +26,8 @@ function normalizeFetch(fetch: string, name: string, manifestBaseUrl: string): s
       !["github.com", "android.googlesource.com", "gitlab.com"].includes(base.hostname.toLowerCase())) {
     throw new Error("Manifest remote uses an unsupported or unsafe HTTPS host");
   }
-  const joined = new URL(name.replace(/^\/+/, ""), fetch.endsWith("/") ? fetch : fetch + "/");
+  const baseUrl = base.toString();
+  const joined = new URL(name.replace(/^\/+/, ""), baseUrl.endsWith("/") ? baseUrl : baseUrl + "/");
   if (joined.protocol !== "https:" || joined.hostname !== base.hostname || joined.pathname.split("/").includes("..")) {
     throw new Error("Manifest project resolves outside its declared remote");
   }
