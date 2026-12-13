@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -69,6 +70,7 @@ type runtimeMeta struct {
 	Architecture string `json:"architecture"`
 	ROMBase string `json:"romBase"`
 	ImageDigest string `json:"imageDigest"`
+	BootstrapCredentialDigest string `json:"bootstrapCredentialDigest"`
 	ID string `json:"id"`
 	CreatedAt time.Time `json:"createdAt"`
 	Deadline time.Time `json:"deadline"`
@@ -169,10 +171,16 @@ func (r *LinuxRuntime) Bootstrap(id,credential string)error{
 	r.mu.Lock();defer r.mu.Unlock()
 	if !instancePattern.MatchString(id)||!bootstrapCredentialPattern.MatchString(credential){return errors.New("invalid VM bootstrap identity or credential")}
 	meta,err:=r.readMeta(id);if err!=nil{return err}
-	if meta.Phase=="running" { return nil }
+	credentialSum:=sha256.Sum256([]byte(credential))
+	credentialDigest:=hex.EncodeToString(credentialSum[:])
+	if meta.Phase=="running" {
+		if subtle.ConstantTimeCompare([]byte(meta.BootstrapCredentialDigest),[]byte(credentialDigest))==1{return nil}
+		return errors.New("VM was already bootstrapped with a different credential")
+	}
 	if meta.Phase!="prepared" { return errors.New("VM is not prepared for guest bootstrap") }
 	req:=ProvisionRequest{JobID:meta.JobID,Attempt:meta.Attempt,WorkerID:meta.WorkerID,Architecture:meta.Architecture,ROMBase:meta.ROMBase,ImageDigest:meta.ImageDigest,Resources:meta.Resources,EgressPolicyID:meta.EgressPolicyID,BootstrapCredential:credential}
 	if err:=r.sendBootstrap(meta,req);err!=nil{return err}
+	meta.BootstrapCredentialDigest=credentialDigest
 	meta.Phase="running"
 	if err:=r.writeMeta(meta);err!=nil{return err}
 	return nil
