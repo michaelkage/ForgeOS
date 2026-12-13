@@ -24,6 +24,8 @@ func TestPinManifestRejectsUnreferencedPinnedRepository(t *testing.T){
 
 func TestPinManifestPinsEveryEnqueueTimeManifestProject(t *testing.T) {
 	s := Snapshot{}
+	s.DeviceTree.RepositoryURL = "https://github.com/LineageOS/device_test_device"
+	s.DeviceTree.CommitSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	s.ManifestProjects = []manifestProjectLock{
 		{Path: "build/make", Name: "LineageOS/android_build", RepositoryURL: "https://github.com/LineageOS/android_build", Revision: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
 		{Path: "frameworks/base", Name: "LineageOS/android_frameworks_base", RepositoryURL: "https://github.com/LineageOS/android_frameworks_base", Revision: "cccccccccccccccccccccccccccccccccccccccc"},
@@ -31,7 +33,7 @@ func TestPinManifestPinsEveryEnqueueTimeManifestProject(t *testing.T) {
 	manifest := `<manifest><remote name="github" fetch="https://github.com/"/><default remote="github" revision="lineage-24.0"/><project name="LineageOS/android_build" path="build/make"/></manifest>`
 	got, external, err := pinManifest(manifest, s)
 	if err != nil { t.Fatal(err) }
-	if len(external) != 0 { t.Fatalf("unexpected external sources: %#v", external) }
+	if len(external) != 1 { t.Fatalf("expected one unrelated device source to remain external: %#v", external) }
 	var decoded struct {
 		Projects []struct {
 			Name string `xml:"name,attr"`
