@@ -21,6 +21,13 @@ var githubPartPattern = regexp.MustCompile("^[A-Za-z0-9_.-]+$")
 var codenamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,63}$`)
 var branchPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$`)
 
+type manifestProjectLock struct {
+	Path string `json:"path"`
+	Name string `json:"name"`
+	RepositoryURL string `json:"repositoryUrl"`
+	Revision string `json:"revision"`
+}
+
 type Snapshot struct {
 	SchemaVersion int `json:"schemaVersion"`
 	Configuration struct {
@@ -49,12 +56,7 @@ type Snapshot struct {
 		SHA256 string `json:"sha256"`
 		Content string `json:"content"`
 	} `json:"manifest"`
-	ManifestProjects []struct {
-		Path string `json:"path"`
-		Name string `json:"name"`
-		RepositoryURL string `json:"repositoryUrl"`
-		Revision string `json:"revision"`
-	} `json:"manifestProjects"`
+	ManifestProjects []manifestProjectLock `json:"manifestProjects"`
 	DeviceTree struct {
 		RepositoryURL string `json:"repositoryUrl"`
 		Branch string `json:"branch"`
