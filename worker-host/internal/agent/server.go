@@ -207,7 +207,9 @@ func validateRequest(r ProvisionRequest) error {
 	if r.Architecture!="x86_64"&&r.Architecture!="arm64"{return errors.New("unsupported architecture")};if r.WorkerID!=""&&!workerPattern.MatchString(r.WorkerID){return errors.New("invalid worker identity")}
 	if r.ROMBase!="lineage"&&r.ROMBase!="crdroid"{return errors.New("unsupported ROM base")}
 	if !digestPattern.MatchString(r.ImageDigest)||!workerPattern.MatchString(r.EgressPolicyID){return errors.New("invalid image or egress policy")}
-	if !bootstrapCredentialPattern.MatchString(r.BootstrapCredential){return errors.New("invalid bootstrap credential")}
+	if r.DeferBootstrap {
+		if r.BootstrapCredential!=""{return errors.New("deferred bootstrap must not contain a pre-issued credential")}
+	} else if !bootstrapCredentialPattern.MatchString(r.BootstrapCredential){return errors.New("invalid bootstrap credential")}
 	bounds:=[][3]int{{r.Resources.CPUCores,2,128},{r.Resources.MemoryMiB,4096,1048576},{r.Resources.DiskGiB,100,4096},{r.Resources.ProcessLimit,128,65536},{r.Resources.WallTimeSeconds,60,172800}}
 	for _,b:=range bounds{if b[0]<b[1]||b[0]>b[2]{return errors.New("resource request outside safe bounds")}}
 	return nil
@@ -232,7 +234,9 @@ func (s *Server) ProvisionLocal(req ProvisionRequest)(Instance,error){
 	if id,ok:=s.requests[req.RequestID];ok{
 		existing:=s.instances[id]
 		if existing.Instance.JobID!=req.JobID||existing.Instance.Attempt!=req.Attempt||existing.Instance.ImageDigest!=req.ImageDigest{return Instance{},errors.New("request ID is already bound to another job attempt")}
-		if evidence,ok:=s.cfg.Runtime.(interface{Evidence(string)(IsolationProfile,error)});ok{if _,err:=evidence.Evidence(id);err!=nil{return Instance{},err}}
+		if !req.DeferBootstrap {
+			if evidence,ok:=s.cfg.Runtime.(interface{Evidence(string)(IsolationProfile,error)});ok{if _,err:=evidence.Evidence(id);err!=nil{return Instance{},err}}
+		}
 		return existing.Instance,nil
 	}
 	for _,existing:=range s.instances{if existing.Instance.JobID==req.JobID&&existing.Instance.Attempt==req.Attempt{return existing.Instance,errors.New("job attempt already has a VM")}}
@@ -240,11 +244,27 @@ func (s *Server) ProvisionLocal(req ProvisionRequest)(Instance,error){
 	id:="fc-"+strings.ReplaceAll(uuid,"-","")
 	now:=time.Now().UTC();instance:=Instance{Provider:providerID,InstanceID:id,JobID:req.JobID,Attempt:req.Attempt,Architecture:req.Architecture,ImageDigest:req.ImageDigest,CreatedAt:now}
 	if err:=s.cfg.Runtime.Provision(req,id);err!=nil{_ = s.cfg.Runtime.Terminate(id);return instance,fmt.Errorf("provision Firecracker worker: %w",err)}
-	if evidence,ok:=s.cfg.Runtime.(interface{Evidence(string)(IsolationProfile,error)});ok{if _,err:=evidence.Evidence(id);err!=nil{_ = s.cfg.Runtime.Terminate(id);return instance,fmt.Errorf("host isolation evidence failed: %w",err)}}
+	if !req.DeferBootstrap {
+		if evidence,ok:=s.cfg.Runtime.(interface{Evidence(string)(IsolationProfile,error)});ok{if _,err:=evidence.Evidence(id);err!=nil{_ = s.cfg.Runtime.Terminate(id);return instance,fmt.Errorf("host isolation evidence failed: %w",err)}}
+	}
 	record:=storedInstance{Instance:instance,RequestID:req.RequestID,Resources:req.Resources,CreatedAt:now}
 	s.instances[id]=record;s.requests[req.RequestID]=id
 	if err:=s.saveState();err!=nil{delete(s.instances,id);delete(s.requests,req.RequestID);_ = s.cfg.Runtime.Terminate(id);return instance,fmt.Errorf("persist worker state: %w",err)}
 	return instance,nil
+}
+
+func (s *Server) BootstrapLocal(instanceID,credential string)error{
+	if !instancePattern.MatchString(instanceID)||!bootstrapCredentialPattern.MatchString(credential){return errors.New("invalid local bootstrap identity or credential")}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _,ok:=s.instances[instanceID];!ok{return errors.New("prepared worker instance was not found")}
+	bootstrap,ok:=s.cfg.Runtime.(interface{Bootstrap(string,string)error})
+	if !ok{return errors.New("runtime does not support deferred guest bootstrap")}
+	if err:=bootstrap.Bootstrap(instanceID,credential);err!=nil{return err}
+	evidence,ok:=s.cfg.Runtime.(interface{Evidence(string)(IsolationProfile,error)})
+	if !ok{return errors.New("runtime does not provide enforcement evidence")}
+	if _,err:=evidence.Evidence(instanceID);err!=nil{return fmt.Errorf("host isolation evidence failed after guest bootstrap: %w",err)}
+	return nil
 }
 
 func (s *Server) TerminateLocal(instanceID string)error{
