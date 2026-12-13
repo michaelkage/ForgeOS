@@ -25,7 +25,7 @@ No device records are seeded. A maintainer registers a device-tree GitHub reposi
 
 ## Requirements and setup
 
-Requirements: Node.js 22+, PostgreSQL 15+, npm.
+Requirements: Node.js 22+, PostgreSQL 15+, npm, and Git 2.39+ (the platform resolves upstream manifest refs with `git ls-remote`).
 
 From this directory:
 
