@@ -54,7 +54,7 @@ func Run(ctx context.Context,cfg Config)error{
 	if err:=checkoutExternalSources(ctx,workspace,s,externalSources);err!=nil{return fmt.Errorf("stage pinned device, kernel, and vendor sources: %w",err)}
 	lockfile,err:=captureSourceLockfile(ctx,workspace,s,externalSources)
 	if err!=nil{return fmt.Errorf("capture immutable Android source revisions: %w",err)}
-	if err:=verifyManifestProjectLockfile(lockfile,s);err!=nil{return err}
+	if err:=verifyManifestProjectLockfile(lockfile,s,externalSources);err!=nil{return err}
 	lockfileBytes,err:=json.Marshal(lockfile);if err!=nil{return err}
 	target:="lineage_"+s.Device.Codename+"-userdebug"
 	script:="set -euo pipefail; source build/envsetup.sh; lunch \"$1\"; mka bacon"
@@ -113,20 +113,28 @@ func captureSourceLockfile(ctx context.Context,workspace string,s Snapshot,exter
 	return out,nil
 }
 
-func verifyManifestProjectLockfile(lockfile sourceLockfile,s Snapshot)error{
-	if len(lockfile.Projects)!=len(s.ManifestProjects){
-		return fmt.Errorf("checked-out Android project set differs from enqueue-time manifest lock: expected %d projects, found %d",len(s.ManifestProjects),len(lockfile.Projects))
+func verifyManifestProjectLockfile(lockfile sourceLockfile,s Snapshot,external []pinnedSource)error{
+	expected:=make(map[string]lockedProject,len(s.ManifestProjects)+len(external))
+	for _,project:=range s.ManifestProjects{
+		expected[project.Path]=lockedProject{Path:project.Path,Name:project.Name,Revision:strings.ToLower(project.Revision)}
+	}
+	for _,source:=range external{
+		destination,err:=sourceDestination(source,s.Device.Codename);if err!=nil{return err}
+		expected[destination]=lockedProject{Path:destination,Name:source.URL,Revision:strings.ToLower(source.SHA)}
+	}
+	if len(lockfile.Projects)!=len(expected){
+		return fmt.Errorf("checked-out Android project set differs from enqueue-time lock: expected %d projects including explicit overlays, found %d",len(expected),len(lockfile.Projects))
 	}
 	checkedOut:=make(map[string]lockedProject,len(lockfile.Projects))
 	for _,project:=range lockfile.Projects{
 		if _,exists:=checkedOut[project.Path];exists{return fmt.Errorf("checked-out Android source contains duplicate project path %q",project.Path)}
 		checkedOut[project.Path]=project
 	}
-	for _,expected:=range s.ManifestProjects{
-		actual,ok:=checkedOut[expected.Path]
-		if !ok{return fmt.Errorf("repo sync omitted manifest project %s at %s",expected.Name,expected.Path)}
-		if actual.Name!=expected.Name||!strings.EqualFold(actual.Revision,expected.Revision){
-			return fmt.Errorf("checked-out manifest project %s does not match its enqueue-time immutable revision",expected.Path)
+	for path,want:=range expected{
+		actual,ok:=checkedOut[path]
+		if !ok{return fmt.Errorf("repo sync omitted locked project %s at %s",want.Name,path)}
+		if actual.Name!=want.Name||!strings.EqualFold(actual.Revision,want.Revision){
+			return fmt.Errorf("checked-out project %s does not match its enqueue-time immutable revision",path)
 		}
 	}
 	return nil
