@@ -55,7 +55,7 @@ func TestVerifyManifestProjectLockfileRejectsCheckoutDrift(t *testing.T) {
 	valid := sourceLockfile{SchemaVersion: 1, Projects: []lockedProject{{Path: "frameworks/base", Name: "LineageOS/android_frameworks_base", Revision: s.ManifestProjects[0].Revision}}}
 	if err := verifyManifestProjectLockfile(valid, s, nil); err != nil { t.Fatalf("valid immutable checkout rejected: %v", err) }
 	valid.Projects[0].Revision = "dddddddddddddddddddddddddddddddddddddddd"
-	if err := verifyManifestProjectLockfile(valid, s); err == nil { t.Fatal("expected upstream revision drift rejection") }
+	if err := verifyManifestProjectLockfile(valid, s, nil); err == nil { t.Fatal("expected upstream revision drift rejection") }
 	if err := verifyManifestProjectLockfile(sourceLockfile{}, s, nil); err == nil { t.Fatal("expected missing manifest project rejection") }
 }
 func TestValidateManifestFileGraphRequiresEveryIncludedFile(t *testing.T) {
@@ -91,7 +91,7 @@ func TestVerifyManifestProjectLockfileRejectsDuplicatePaths(t *testing.T) {
 		{Path: "frameworks/base", Name: "LineageOS/android_frameworks_base", Revision: s.ManifestProjects[0].Revision},
 		{Path: "frameworks/base", Name: "LineageOS/android_frameworks_base", Revision: s.ManifestProjects[0].Revision},
 	}}
-	if err := verifyManifestProjectLockfile(lock, s); err == nil { t.Fatal("expected duplicate project path rejection") }
+	if err := verifyManifestProjectLockfile(lock, s, nil); err == nil { t.Fatal("expected duplicate project path rejection") }
 }
 
 func TestVerifyManifestProjectLockfileIncludesExplicitExternalSources(t *testing.T) {
