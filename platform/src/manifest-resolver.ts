@@ -149,6 +149,6 @@ export async function resolveManifestProjects(manifestRoot: string, manifestPath
       resolved.push({ path: entry.path, name: entry.name, repositoryUrl, revision });
     }
   }
-  resolved.sort((a, b) => a.path.localeCompare(b.path));
+  resolved.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   return resolved;
 }
