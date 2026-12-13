@@ -651,13 +651,17 @@ func (r *LinuxRuntime) SweepExpired()error{
 	entries,e:=os.ReadDir(r.cfg.StateDir);if os.IsNotExist(e){return nil};if e!=nil{return e}
 	hasVM:=false;for _,entry:=range entries{if entry.IsDir()&&instancePattern.MatchString(entry.Name()){hasVM=true;break}}
 	if !hasVM{return nil}
-	if time.Since(r.hostVerifiedAt)>=5*time.Second{if err:=verifyHostHardening();err!=nil{return r.terminateAllForHostDrift(err)};if err:=verifyNetworkPools();err!=nil{return r.terminateAllForHostDrift(err)};r.hostVerifiedAt=time.Now()}
-	if err:=r.moveKvmPitThreads();err!=nil{return r.terminateAllForHostDrift(err)}
+	if time.Since(r.hostVerifiedAt)>=5*time.Second{
+		if err:=verifyHostHardening();err!=nil{return r.terminateAllForHostDrift(err)}
+		if err:=verifyNetworkPools();err!=nil{return r.terminateAllForHostDrift(err)}
+		if err:=r.moveKvmPitThreads();err!=nil{return r.terminateAllForHostDrift(err)}
+		r.hostVerifiedAt=time.Now()
+	}
 	var errs []error
 	for _,entry:=range entries{
 		if !entry.IsDir()||!instancePattern.MatchString(entry.Name()){continue}
 		m,e:=r.readMeta(entry.Name());if os.IsNotExist(e){_ = os.RemoveAll(filepath.Join(r.cfg.StateDir,entry.Name()));continue};if e!=nil{errs=append(errs,e);continue}
-		if m.Phase=="running"&&!r.terminating[m.ID]&&!time.Now().After(m.Deadline){
+		if (m.Phase=="running"||m.Phase=="prepared")&&!r.terminating[m.ID]&&!time.Now().After(m.Deadline){
 			if time.Since(r.verifiedAt[m.ID])>=5*time.Second{
 				verifyErr:=r.verifyFirecrackerInCgroup(m);if verifyErr==nil{verifyErr=r.verifyCgroupLimits(m)};if verifyErr==nil{verifyErr=r.verifyNetworkIsolation(m)}
 				if verifyErr!=nil{m.Phase="terminating";r.terminating[m.ID]=true;_ = r.writeMeta(m);if e=r.cleanup(m);e!=nil{errs=append(errs,e)};errs=append(errs,fmt.Errorf("VM %s isolation drift: %w",m.ID,verifyErr));continue}
