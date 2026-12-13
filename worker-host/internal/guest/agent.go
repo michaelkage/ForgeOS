@@ -65,7 +65,7 @@ import (
 var uuidRE=regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 var credentialRE=regexp.MustCompile(`^[A-Za-z0-9_-]{40,64}$`)
 )
-var snapshotDigestRE=regexp.MustCompile(`^[a-f0-9]{64}//go:build linux
+var snapshotDigestRE=regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 package guest
 
