@@ -61,8 +61,8 @@ async function readManifestTree(root: string, manifestPath: string, seen: Set<st
     remotes.set(name, { name, fetch, ...(typeof revision === "string" ? { revision } : {}) });
   }
   const defaultNode = attrs(doc.default);
-  const defaultRemote = typeof defaultNode["@remote"] === "string" ? defaultNode["@remote"] as string : "";
-  const defaultRevision = typeof defaultNode["@revision"] === "string" ? defaultNode["@revision"] as string : "";
+  const defaultRemote = typeof defaultNode["@remote"] === "string" ? defaultNode["@remote"] as string : inheritedDefaultRemote || remotes.keys().next().value || "";
+  const defaultRevision = typeof defaultNode["@revision"] === "string" ? defaultNode["@revision"] as string : inheritedDefaultRevision;
 
   for (const raw of asList(doc.project as XmlRecord | XmlRecord[] | undefined)) {
     const item = attrs(raw);
