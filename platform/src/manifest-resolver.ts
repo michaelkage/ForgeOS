@@ -131,23 +131,20 @@ export async function resolveManifestProjects(manifestRoot: string, manifestPath
     groups.set(url, group);
   }
   const resolved: ResolvedManifestProject[] = [];
-  for (const [repositoryUrl, entries] of groups) {
-    const refs = await resolveRemoteRefs(repositoryUrl, entries.map(entry => entry.revision));
-    for (const entry of entries) {
-      let revision = entry.revision;
-      if (!shaPattern.test(revision)) {
-        const candidates = revision.startsWith("refs/heads/") || revision.startsWith("refs/tags/") ? [revision] :
-          ["refs/heads/" + revision, "refs/tags/" + revision];
-        let sha: string | undefined;
-        for (const candidate of candidates) {
-          sha = refs.get(candidate + "^{}") ?? refs.get(candidate);
-          if (sha) break;
-        }
-        if (!sha) throw new Error("Unable to resolve manifest revision " + revision + " for " + repositoryUrl);
-        revision = sha;
-      }
-      resolved.push({ path: entry.path, name: entry.name, repositoryUrl, revision });
-    }
+  const batches = [...groups.entries()];
+  const concurrency = 8;
+  for (let offset = 0; offset < batches.length; offset += concurrency) {
+    const batch = batches.slice(offset, offset + concurrency);
+    const results = await Promise.all(batch.map(async ([repositoryUrl, entries]) => {
+      const refs = await resolveRemoteRefs(repositoryUrl, entries.map(entry => entry.revision));
+      return entries.map(entry => {
+        let revision: string;
+        try { revision = resolveImmutableRevision(entry.revision, refs); }
+        catch { throw new Error("Unable to resolve manifest revision " + entry.revision + " for " + repositoryUrl); }
+        return { path: entry.path, name: entry.name, repositoryUrl, revision };
+      });
+    }));
+    resolved.push(...results.flat());
   }
   resolved.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   return resolved;
