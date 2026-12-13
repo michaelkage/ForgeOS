@@ -30,7 +30,7 @@ function normalizeFetch(fetch: string, name: string): string {
   if (joined.protocol !== "https:" || joined.hostname !== base.hostname || joined.pathname.split("/").includes("..")) {
     throw new Error("Manifest project resolves outside its declared remote");
   }
-  return joined.toString().replace(/\/$/, "").replace(/\.git$/, "") + ".git";
+  return joined.toString().replace(/\/$/, "").replace(/\.git$/, "");
 }
 function normalizeRevision(value: string): string {
   if (shaPattern.test(value)) return value.toLowerCase();
