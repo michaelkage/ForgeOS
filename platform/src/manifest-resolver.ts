@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { resolve, relative, isAbsolute } from "node:path";
 import { readFile } from "node:fs/promises";
-import { XMLParser } from "fast-xml-parser";
+import { XMLParser, XMLValidator } from "fast-xml-parser";
 
 const execFileAsync = promisify(execFile);
 const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: "@", allowBooleanAttributes: true });
@@ -16,6 +16,40 @@ type Remote = { name: string; fetch: string; revision?: string };
 type Project = { name: string; path: string; remote: string; revision: string };
 
 export type ResolvedManifestProject = { path: string; name: string; repositoryUrl: string; revision: string };
+
+export type ResolvedManifestFile = { path: string; content: string; sha256: string };
+
+export async function readManifestFiles(manifestRoot: string, manifestPath: string): Promise<ResolvedManifestFile[]> {
+  const files: ResolvedManifestFile[] = [];
+  const seen = new Set<string>();
+  let totalBytes = 0;
+  const visit = async (path: string): Promise<void> => {
+    if (!allowedManifestFiles.has(path) || seen.has(path)) {
+      if (seen.has(path)) throw new Error("Manifest include cycle detected");
+      throw new Error("Manifest includes a file outside the platform allowlist");
+    }
+    seen.add(path);
+    const target = resolve(manifestRoot, path), rel = relative(resolve(manifestRoot), target);
+    if (rel.startsWith("..") || isAbsolute(rel)) throw new Error("Manifest include escapes the configured root");
+    const buffer = await readFile(target);
+    totalBytes += buffer.byteLength;
+    if (totalBytes > 2 * 1024 * 1024) throw new Error("Combined manifest files exceed the 2 MiB snapshot limit");
+    const content = buffer.toString("utf8");
+    if (XMLValidator.validate(content) !== true) throw new Error("Included manifest XML is malformed: " + path);
+    const doc = attrs(parser.parse(content).manifest);
+    if (Object.keys(doc).length === 0) throw new Error("Included manifest has no manifest root: " + path);
+    files.push({ path, content, sha256: createHash("sha256").update(buffer).digest("hex") });
+    for (const raw of asList(doc.include as XmlRecord | XmlRecord[] | undefined)) {
+      const name = attrs(raw)["@name"];
+      if (typeof name !== "string") throw new Error("Manifest include has no name");
+      await visit(name);
+    }
+    if (doc.submanifest !== undefined) throw new Error("External submanifests are not supported by the immutable resolver");
+  };
+  await visit(manifestPath);
+  files.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  return files;
+}
 
 function attrs(value: unknown): XmlRecord {
   return value && typeof value === "object" && !Array.isArray(value) ? value as XmlRecord : {};
