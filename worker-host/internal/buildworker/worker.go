@@ -39,9 +39,11 @@ func Run(ctx context.Context,cfg Config)error{
 	manifestURL:=lineageManifestURL;if s.Configuration.ROMBase=="crdroid"{manifestURL=crdroidManifestURL}
 	manifestArgs:=[]string{"init","-u",manifestURL,"-b",s.Configuration.ManifestRevision,"-m",s.Manifest.Path,"--depth=1","--no-clone-bundle"}
 	if err:=run(ctx,workspace,30*time.Minute,"/usr/local/bin/repo",manifestArgs...);err!=nil{return fmt.Errorf("repo init: %w",err)}
-	manifestPath:=filepath.Join(workspace,".repo","manifests",filepath.FromSlash(s.Manifest.Path))
-	if err:=os.MkdirAll(filepath.Dir(manifestPath),0700);err!=nil{return err}
-	if err:=os.WriteFile(manifestPath,[]byte(s.Manifest.Content),0600);err!=nil{return err}
+	for _,manifestFile:=range s.ManifestFiles{
+		manifestPath:=filepath.Join(workspace,".repo","manifests",filepath.FromSlash(manifestFile.Path))
+		if err:=os.MkdirAll(filepath.Dir(manifestPath),0700);err!=nil{return err}
+		if err:=os.WriteFile(manifestPath,[]byte(manifestFile.Content),0600);err!=nil{return err}
+	}
 	manifest,externalSources,err:=pinManifest(s.Manifest.Content,s);if err!=nil{return err}
 	if len(manifest)>0{
 		if err:=os.MkdirAll(filepath.Join(workspace,".repo","local_manifests"),0700);err!=nil{return err}
