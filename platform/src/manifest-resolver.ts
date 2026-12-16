@@ -92,6 +92,11 @@ async function readManifestTree(root: string, manifestPath: string, seen: Set<st
   if (!file) throw new Error("Manifest snapshot omits included file: " + manifestPath);
   const doc = attrs(parser.parse(file.content).manifest);
   if (Object.keys(doc).length === 0) throw new Error("Included manifest has no manifest root");
+  for (const directive of ["remove-project", "extend-project", "submanifest", "manifest-server", "superproject"]) {
+    if (doc[directive] !== undefined) {
+      throw new Error("Manifest directive requires unsupported project-resolution semantics: " + directive);
+    }
+  }
 
   const remotes = new Map<string, Remote>(inheritedRemotes);
   for (const raw of asList(doc.remote as XmlRecord | XmlRecord[] | undefined)) {
