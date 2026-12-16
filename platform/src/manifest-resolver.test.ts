@@ -75,3 +75,66 @@ test("rejects duplicate project paths across included manifests", async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+
+test("resolves Gitiles and GitLab remotes without provider-specific URL rewriting", async () => {
+  const root = await mkdtemp(join(tmpdir(), "forgeos-manifest-providers-"));
+  try {
+    await writeFile(join(root, "default.xml"), `<manifest>
+      <remote name="aosp" fetch="https://android.googlesource.com" revision="refs/heads/main"/>
+      <remote name="gitlab" fetch="https://gitlab.com/" revision="refs/heads/stable"/>
+      <default remote="aosp"/>
+      <project name="platform/frameworks/base" path="frameworks/base"/>
+      <project name="mobile/face-unlock" path="packages/apps/FaceUnlock" remote="gitlab"/>
+    </manifest>`);
+    const calls: string[] = [];
+    const result = await resolveManifestProjects(root, "default.xml", async (url, revisions) => {
+      calls.push(url);
+      const revision = revisions[0]!;
+      return new Map([[revision, "a".repeat(40)]]);
+    });
+    assert.deepEqual(calls.sort(), [
+      "https://android.googlesource.com/platform/frameworks/base",
+      "https://gitlab.com/mobile/face-unlock"
+    ]);
+    assert.equal(result.length, 2);
+    assert.ok(result.every(project => project.revision === "a".repeat(40)));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("fails the complete resolution when any repository lookup fails", async () => {
+  const root = await mkdtemp(join(tmpdir(), "forgeos-manifest-missing-"));
+  try {
+    await writeFile(join(root, "default.xml"), `<manifest>
+      <remote name="github" fetch="https://github.com/"/>
+      <default remote="github" revision="refs/heads/main"/>
+      <project name="LineageOS/android_build" path="build/make"/>
+      <project name="LineageOS/missing_project" path="frameworks/missing"/>
+    </manifest>`);
+    await assert.rejects(
+      () => resolveManifestProjects(root, "default.xml", async (url) => {
+        if (url.endsWith("missing_project")) throw new Error("repository not found");
+        return new Map([["refs/heads/main", "b".repeat(40)]]);
+      }),
+      /repository not found/
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("rejects non-HTTPS and unapproved upstream hosts", async () => {
+  const root = await mkdtemp(join(tmpdir(), "forgeos-manifest-unsafe-"));
+  try {
+    await writeFile(join(root, "default.xml"), `<manifest>
+      <remote name="unsafe" fetch="https://example.invalid/"/>
+      <default remote="unsafe" revision="refs/heads/main"/>
+      <project name="attacker/repository" path="frameworks/unsafe"/>
+    </manifest>`);
+    await assert.rejects(() => resolveManifestProjects(root, "default.xml", async () => new Map()), /unsupported or unsafe HTTPS host/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
