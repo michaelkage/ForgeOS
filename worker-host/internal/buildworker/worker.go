@@ -37,13 +37,9 @@ func Run(ctx context.Context,cfg Config)error{
 	if err:=os.MkdirAll(filepath.Dir(artifact),0700);err!=nil{return err}
 	if _,err:=os.Stat(filepath.Join(workspace,"build","envsetup.sh"));err==nil{return errors.New("workspace already contains Android source; refusing to reuse non-empty source state")}
 	manifestURL:=lineageManifestURL;if s.Configuration.ROMBase=="crdroid"{manifestURL=crdroidManifestURL}
-	manifestArgs:=[]string{"init","-u",manifestURL,"-b",s.Configuration.ManifestRevision,"-m",s.Manifest.Path,"--depth=1","--groups=all","--no-clone-bundle"}
+	manifestArgs:=[]string{"init","-u",manifestURL,"-b",s.Configuration.ManifestRevision,"-m","default.xml","--depth=1","--groups=all","--no-clone-bundle"}
 	if err:=run(ctx,workspace,30*time.Minute,"/usr/local/bin/repo",manifestArgs...);err!=nil{return fmt.Errorf("repo init: %w",err)}
-	for _,manifestFile:=range s.ManifestFiles{
-		manifestPath:=filepath.Join(workspace,".repo","manifests",filepath.FromSlash(manifestFile.Path))
-		if err:=os.MkdirAll(filepath.Dir(manifestPath),0700);err!=nil{return err}
-		if err:=os.WriteFile(manifestPath,[]byte(manifestFile.Content),0600);err!=nil{return err}
-	}
+	if err:=installManifestSnapshot(workspace,s);err!=nil{return fmt.Errorf("install immutable manifest snapshot: %w",err)}
 	manifest,externalSources,err:=pinManifest(s.Manifest.Content,s);if err!=nil{return err}
 	if len(manifest)>0{
 		if err:=os.MkdirAll(filepath.Join(workspace,".repo","local_manifests"),0700);err!=nil{return err}
