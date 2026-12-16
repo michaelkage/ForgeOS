@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 )
@@ -80,6 +82,38 @@ func pinManifest(content string, s Snapshot) ([]byte, []pinnedSource, error) {
 		if err:=enc.Flush();err!=nil{return nil,nil,err}
 	}
 	return out.Bytes(),external,nil
+}
+
+func installManifestSnapshot(workspace string, s Snapshot) error {
+	if s.Manifest.Path == "" || !safeRelativePath(s.Manifest.Path) {
+		return errors.New("selected manifest path is invalid")
+	}
+	manifestRoot := filepath.Join(workspace, ".repo", "manifests")
+	for _, file := range s.ManifestFiles {
+		if file.Path == "" || !safeRelativePath(file.Path) {
+			return errors.New("manifest snapshot contains an unsafe path")
+		}
+		target := filepath.Join(manifestRoot, filepath.FromSlash(file.Path))
+		rel, err := filepath.Rel(manifestRoot, target)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			return errors.New("manifest snapshot path escapes the manifest repository")
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+			return fmt.Errorf("create manifest directory: %w", err)
+		}
+		if err := os.WriteFile(target, []byte(file.Content), 0600); err != nil {
+			return fmt.Errorf("write manifest snapshot %s: %w", file.Path, err)
+		}
+	}
+	link := filepath.Join(workspace, ".repo", "manifest.xml")
+	if err := os.Remove(link); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("replace selected repo manifest link: %w", err)
+	}
+	target := filepath.Join("manifests", filepath.FromSlash(s.Manifest.Path))
+	if err := os.Symlink(target, link); err != nil {
+		return fmt.Errorf("select immutable repo manifest: %w", err)
+	}
+	return nil
 }
 
 func validateManifestFileGraph(root string, files []manifestFileSnapshot) error {
