@@ -138,3 +138,22 @@ test("rejects non-HTTPS and unapproved upstream hosts", async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+
+test("rejects manifest directives whose project mutations are not implemented", async () => {
+  const root = await mkdtemp(join(tmpdir(), "forgeos-manifest-directive-"));
+  try {
+    await writeFile(join(root, "default.xml"), `<manifest>
+      <remote name="github" fetch="https://github.com/"/>
+      <default remote="github" revision="refs/heads/main"/>
+      <project name="LineageOS/android_build" path="build/make"/>
+      <remove-project name="LineageOS/android_build"/>
+    </manifest>`);
+    await assert.rejects(
+      () => resolveManifestProjects(root, "default.xml", async () => new Map()),
+      /unsupported project-resolution semantics: remove-project/
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
