@@ -2,6 +2,8 @@ package buildworker
 
 import (
 	"encoding/xml"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -105,4 +107,39 @@ func TestVerifyManifestProjectLockfileIncludesExplicitExternalSources(t *testing
 	}}
 	if err := verifyManifestProjectLockfile(lock, s, external); err != nil { t.Fatalf("explicit external source rejected: %v", err) }
 	if err := verifyManifestProjectLockfile(sourceLockfile{SchemaVersion: 1, Projects: lock.Projects[:1]}, s, external); err == nil { t.Fatal("expected missing external source rejection") }
+}
+
+func TestInstallManifestSnapshotSelectsSnapshottedIncludedManifest(t *testing.T) {
+	workspace := t.TempDir()
+	s := Snapshot{}
+	s.Manifest.Path = "snippets/crdroid.xml"
+	s.ManifestFiles = []manifestFileSnapshot{
+		{Path: "snippets/crdroid.xml", Content: "<manifest><include name=\\"snippets/shared.xml\\"/></manifest>"},
+		{Path: "snippets/shared.xml", Content: "<manifest></manifest>"},
+	}
+	if err := os.MkdirAll(filepath.Join(workspace, ".repo", "manifests"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, ".repo", "manifest.xml"), []byte("old manifest"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := installManifestSnapshot(workspace, s); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(workspace, ".repo", "manifest.xml")
+	target, err := os.Readlink(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target != filepath.Join("manifests", "snippets", "crdroid.xml") {
+		t.Fatalf("unexpected selected manifest link %q", target)
+	}
+	selected, err := os.ReadFile(link)
+	if err != nil || string(selected) != s.ManifestFiles[0].Content {
+		t.Fatalf("selected manifest does not match snapshot: %q, %v", selected, err)
+	}
+	included, err := os.ReadFile(filepath.Join(workspace, ".repo", "manifests", "snippets", "shared.xml"))
+	if err != nil || string(included) != s.ManifestFiles[1].Content {
+		t.Fatalf("included manifest does not match snapshot: %q, %v", included, err)
+	}
 }
