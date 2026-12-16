@@ -114,7 +114,7 @@ func TestInstallManifestSnapshotSelectsSnapshottedIncludedManifest(t *testing.T)
 	s := Snapshot{}
 	s.Manifest.Path = "snippets/crdroid.xml"
 	s.ManifestFiles = []manifestFileSnapshot{
-		{Path: "snippets/crdroid.xml", Content: "<manifest><include name=\\"snippets/shared.xml\\"/></manifest>"},
+		{Path: "snippets/crdroid.xml", Content: `<manifest><include name="snippets/shared.xml"/></manifest>`},
 		{Path: "snippets/shared.xml", Content: "<manifest></manifest>"},
 	}
 	if err := os.MkdirAll(filepath.Join(workspace, ".repo", "manifests"), 0700); err != nil {
