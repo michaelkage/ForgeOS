@@ -478,8 +478,16 @@ func (r *LinuxRuntime) cleanup(m runtimeMeta)error{
 	return nil
 }
 func (r *LinuxRuntime) terminateAllForHostDrift(cause error)error{
-	entries,_:=os.ReadDir(r.cfg.StateDir);var errs []error
-	for _,entry:=range entries{if !entry.IsDir()||!instancePattern.MatchString(entry.Name()){continue};if m,e:=r.readMeta(entry.Name());e==nil{m.Phase="terminating";r.terminating[m.ID]=true;_ = r.writeMeta(m);if e=r.cleanup(m);e!=nil{errs=append(errs,e)}}}
+	entries,readErr:=os.ReadDir(r.cfg.StateDir);var errs []error
+	if readErr!=nil{return errors.Join(cause,fmt.Errorf("enumerate VM state during host drift: %w",readErr))}
+	for _,entry:=range entries{
+		if !entry.IsDir()||!instancePattern.MatchString(entry.Name()){continue}
+		m,e:=r.readMeta(entry.Name())
+		if e!=nil{errs=append(errs,fmt.Errorf("host drift: cannot safely recover VM %s without valid metadata: %w",entry.Name(),e));continue}
+		m.Phase="terminating";r.terminating[m.ID]=true
+		if e=r.writeMeta(m);e!=nil{errs=append(errs,fmt.Errorf("persist host-drift teardown intent for %s: %w",m.ID,e));continue}
+		if e=r.cleanup(m);e!=nil{errs=append(errs,fmt.Errorf("teardown VM %s after host drift: %w",m.ID,e))}
+	}
 	return errors.Join(append([]error{cause},errs...)...)
 }
 func (r *LinuxRuntime) verifyCgroupLimits(m runtimeMeta)error{
@@ -610,7 +618,7 @@ func (r *LinuxRuntime) SweepExpired()error{
 	var errs []error
 	for _,entry:=range entries{
 		if !entry.IsDir()||!instancePattern.MatchString(entry.Name()){continue}
-		m,e:=r.readMeta(entry.Name());if os.IsNotExist(e){_ = os.RemoveAll(filepath.Join(r.cfg.StateDir,entry.Name()));continue};if e!=nil{errs=append(errs,e);continue}
+		m,e:=r.readMeta(entry.Name());if os.IsNotExist(e){errs=append(errs,fmt.Errorf("instance %s has state but no recovery metadata; refusing to discard potentially live VM resources",entry.Name()));continue};if e!=nil{errs=append(errs,fmt.Errorf("read runtime metadata for %s: %w",entry.Name(),e));continue}
 		if m.Phase=="running"&&!r.terminating[m.ID]&&!time.Now().After(m.Deadline){
 			if time.Since(r.verifiedAt[m.ID])>=5*time.Second{
 				verifyErr:=r.verifyFirecrackerInCgroup(m);if verifyErr==nil{verifyErr=r.verifyCgroupLimits(m)};if verifyErr==nil{verifyErr=r.verifyNetworkIsolation(m)}
@@ -619,7 +627,7 @@ func (r *LinuxRuntime) SweepExpired()error{
 			}
 			continue
 		}
-		m.Phase="terminating";r.terminating[m.ID]=true;_ = r.writeMeta(m);if e=r.cleanup(m);e!=nil{errs=append(errs,e)}
+		m.Phase="terminating";r.terminating[m.ID]=true;if e=r.writeMeta(m);e!=nil{errs=append(errs,fmt.Errorf("persist expiry teardown intent for %s: %w",m.ID,e));continue};if e=r.cleanup(m);e!=nil{errs=append(errs,e)}
 	}
 	if len(errs)>0{return errors.Join(errs...)};return nil
 }
