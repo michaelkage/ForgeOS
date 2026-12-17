@@ -510,19 +510,84 @@ func (r *LinuxRuntime) cleanup(m runtimeMeta) error {
 	if err:=ctx.Err();err!=nil{return fmt.Errorf("VM teardown deadline exceeded before storage cleanup: %w",err)}
 	mounted,e:=isMountPoint(m.JailDir);if e!=nil{return e};if mounted{if e=run(ctx,"/usr/bin/umount",m.JailDir);e!=nil{return fmt.Errorf("unmount encrypted VM storage: %w",e)}}
 	mounted,e=isMountPoint(m.JailDir);if e!=nil{return e};if mounted{return errors.New("encrypted VM storage remains mounted after teardown")}
-	if _,e:=os.Stat(filepath.Join("/dev/mapper",m.Mapper));e==nil{if e=run(ctx,"/usr/sbin/cryptsetup","close",m.Mapper);e!=nil{return fmt.Errorf("close encrypted VM storage: %w",e)}}
-	if _,e:=os.Stat(filepath.Join("/dev/mapper",m.Mapper));e==nil{return errors.New("encrypted VM mapping remains after teardown")}
-	if _,e:=os.Stat(m.CgroupPath);e==nil{if e=os.Remove(m.CgroupPath);e!=nil{return fmt.Errorf("remove VM cgroup: %w",e)}}
-	if _,e:=os.Stat(m.CgroupPath);e==nil{return errors.New("VM cgroup remains after teardown")}
+	mapperPath := filepath.Join("/dev/mapper", m.Mapper)
+	mapperExists, err := pathExists(mapperPath)
+	if err != nil {
+		return fmt.Errorf("inspect encrypted VM mapping: %w", err)
+	}
+	if mapperExists {
+		if err := run(ctx, "/usr/sbin/cryptsetup", "close", m.Mapper); err != nil {
+			return fmt.Errorf("close encrypted VM storage: %w", err)
+		}
+	}
+	mapperExists, err = pathExists(mapperPath)
+	if err != nil {
+		return fmt.Errorf("verify encrypted VM mapping removal: %w", err)
+	}
+	if mapperExists {
+		return errors.New("encrypted VM mapping remains after teardown")
+	}
+	cgroupExists, err := pathExists(m.CgroupPath)
+	if err != nil {
+		return fmt.Errorf("inspect VM cgroup: %w", err)
+	}
+	if cgroupExists {
+		if err := os.Remove(m.CgroupPath); err != nil {
+			return fmt.Errorf("remove VM cgroup: %w", err)
+		}
+	}
+	cgroupExists, err = pathExists(m.CgroupPath)
+	if err != nil {
+		return fmt.Errorf("verify VM cgroup removal: %w", err)
+	}
+	if cgroupExists {
+		return errors.New("VM cgroup remains after teardown")
+	}
 	acl,aclErr:=runOutputContext(ctx,"/usr/bin/getfacl","-cp","/dev/kvm");if aclErr!=nil{return fmt.Errorf("inspect KVM device ACL: %w",aclErr)}
 	entry:="user:"+strconv.Itoa(m.UID)+":"
 	if strings.Contains(string(acl),entry){if e=run(ctx,"/usr/bin/setfacl","-x","u:"+strconv.Itoa(m.UID),"/dev/kvm");e!=nil{return fmt.Errorf("remove KVM device ACL: %w",e)};acl,aclErr=runOutputContext(ctx,"/usr/bin/getfacl","-cp","/dev/kvm");if aclErr!=nil||strings.Contains(string(acl),entry){return errors.New("per-VM KVM device ACL remains after teardown")}}
-	if _,e:=os.Stat(filepath.Join("/run/netns",m.NetNS));e==nil{if e=run(ctx,"/usr/sbin/ip","netns","delete",m.NetNS);e!=nil{return fmt.Errorf("remove VM network namespace: %w",e)}}
-	if _,e:=os.Stat(filepath.Join("/run/netns",m.NetNS));e==nil{return errors.New("VM network namespace remains after teardown")}
+	netnsPath := filepath.Join("/run/netns", m.NetNS)
+	netnsExists, err := pathExists(netnsPath)
+	if err != nil {
+		return fmt.Errorf("inspect VM network namespace: %w", err)
+	}
+	if netnsExists {
+		if err := run(ctx, "/usr/sbin/ip", "netns", "delete", m.NetNS); err != nil {
+			return fmt.Errorf("remove VM network namespace: %w", err)
+		}
+	}
+	netnsExists, err = pathExists(netnsPath)
+	if err != nil {
+		return fmt.Errorf("verify VM network namespace removal: %w", err)
+	}
+	if netnsExists {
+		return errors.New("VM network namespace remains after teardown")
+	}
 	if exists,e:=ipLinkExistsContext(ctx,m.HostVeth);e!=nil{return e}else if exists{return errors.New("VM host network interface remains after teardown")}
 	if mounted,e:=isMountPoint(m.JailDir);e!=nil{return e}else if mounted{return errors.New("encrypted VM storage remains mounted after teardown")}
-	if _,e:=os.Stat(m.JailDir);e==nil{if e=os.RemoveAll(m.JailDir);e!=nil{return e}}
-	statePath:=filepath.Join(r.cfg.StateDir,m.ID);if err:=os.RemoveAll(statePath);err!=nil{return err};if _,err:=os.Stat(statePath);!os.IsNotExist(err){return errors.New("ephemeral VM state remains after teardown")}
+	jailExists, err := pathExists(m.JailDir)
+	if err != nil {
+		return fmt.Errorf("inspect encrypted VM jail directory: %w", err)
+	}
+	if jailExists {
+		if err := os.RemoveAll(m.JailDir); err != nil {
+			return fmt.Errorf("remove encrypted VM jail directory: %w", err)
+		}
+	}
+	jailExists, err = pathExists(m.JailDir)
+	if err != nil {
+		return fmt.Errorf("verify encrypted VM jail removal: %w", err)
+	}
+	if jailExists {
+		return errors.New("encrypted VM jail directory remains after teardown")
+	}
+	statePath := filepath.Join(r.cfg.StateDir, m.ID)
+	if err := os.RemoveAll(statePath); err != nil {
+		return err
+	}
+	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+		return errors.New("ephemeral VM state remains after teardown")
+	}
 	delete(r.evidence,m.ID);delete(r.terminating,m.ID);delete(r.verifiedAt,m.ID)
 	return nil
 }
@@ -746,6 +811,17 @@ func (r *LinuxRuntime) SweepExpired()error{
 	if len(errs)>0{return errors.Join(errs...)};return nil
 }
 func verifyImageDigest(path,digest string)error{f,e:=os.Open(path);if e!=nil{return e};defer f.Close();h:=sha256.New();if _,e=io.Copy(h,f);e!=nil{return e};if "sha256:"+hex.EncodeToString(h.Sum(nil))!=digest{return errors.New("worker image bytes do not match the requested immutable SHA-256 digest")};return nil}
+func pathExists(path string) (bool, error) {
+	_, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (r *LinuxRuntime) writeMeta(m runtimeMeta) error {
 	if !instancePattern.MatchString(m.ID) {
 		return errors.New("invalid instance ID for runtime metadata")
