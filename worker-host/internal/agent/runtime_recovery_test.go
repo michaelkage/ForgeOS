@@ -39,3 +39,13 @@ func TestInspectMissingInstanceReportsStopped(t *testing.T) {
 		t.Fatalf("expected absent instance to be stopped, got %q, %v", state, err)
 	}
 }
+
+func TestExpirySweepPreservesOrphanedStateWithoutMetadata(t *testing.T) {
+	stateDir:=t.TempDir()
+	id:="fc-cccccccccccccccccccccccccccccccc"
+	instanceDir:=filepath.Join(stateDir,id)
+	if err:=os.Mkdir(instanceDir,0700);err!=nil{t.Fatal(err)}
+	runtime:=&LinuxRuntime{cfg:LinuxConfig{StateDir:stateDir},evidence:map[string]IsolationProfile{},terminating:map[string]bool{},verifiedAt:map[string]time.Time{},hostVerifiedAt:time.Now()}
+	if err:=runtime.SweepExpired();err==nil{t.Fatal("expected expiry sweep to fail closed on missing metadata")}
+	if _,err:=os.Stat(instanceDir);err!=nil{t.Fatalf("expiry sweep deleted orphaned VM state: %v",err)}
+}
