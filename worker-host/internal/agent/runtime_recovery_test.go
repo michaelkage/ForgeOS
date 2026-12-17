@@ -3,7 +3,10 @@
 package agent
 
 import (
+	"context"
+	"io"
 	"os"
+	"strings"
 	"path/filepath"
 	"testing"
 	"time"
@@ -130,5 +133,23 @@ func TestMakeMetaFailsClosedOnCorruptAllocationMetadata(t *testing.T) {
 	_, err := runtime.makeMeta(ProvisionRequest{}, "fc-ffffffffffffffffffffffffffffffff")
 	if err == nil {
 		t.Fatal("expected allocation to fail when existing VM metadata is corrupt")
+	}
+}
+
+func TestCopyWithContextCopiesAndHonorsCancellation(t *testing.T) {
+	var dst strings.Builder
+	want := strings.Repeat("forgeos", 4096)
+	n, err := copyWithContext(context.Background(), &dst, strings.NewReader(want))
+	if err != nil {
+		t.Fatalf("copy source: %v", err)
+	}
+	if n != int64(len(want)) || dst.String() != want {
+		t.Fatalf("copy mismatch: wrote %d bytes", n)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := copyWithContext(ctx, io.Discard, strings.NewReader("must not be copied")); err == nil {
+		t.Fatal("expected cancelled copy to fail")
 	}
 }
