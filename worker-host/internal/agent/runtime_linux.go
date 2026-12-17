@@ -127,12 +127,12 @@ func (r *LinuxRuntime) Provision(req ProvisionRequest,id string) error {
 	if !instancePattern.MatchString(id){return errors.New("invalid instance ID")}
 	if err:=validateRequest(req);err!=nil{return err}
 	if err:=r.verifyResourceCapacity(req.Resources);err!=nil{return err}
-	if err:=r.preflight();err!=nil{return err}
+	if err:=r.preflight();err!=nil{return err};if err:=provisionCtx.Err();err!=nil{return fmt.Errorf("VM provisioning deadline exceeded during preflight: %w",err)}
 	if err:=regularRootOwned(r.cfg.JailerPath);err!=nil{return fmt.Errorf("jailer binary rejected: %w",err)}
 	if err:=regularRootOwned(r.cfg.FirecrackerPath);err!=nil{return fmt.Errorf("Firecracker binary rejected: %w",err)}
 	kernel:=r.cfg.KernelPaths[req.Architecture];baseImage:=r.cfg.ImagePaths[req.ImageDigest];cidrs,ok:=r.cfg.EgressPolicies[req.EgressPolicyID]
 	if kernel==""||baseImage==""||!ok{return errors.New("architecture, immutable image digest, or egress policy is not allowlisted")}
-	if err:=verifyImageDigest(baseImage,req.ImageDigest);err!=nil{return err}
+	if err:=verifyImageDigest(provisionCtx,baseImage,req.ImageDigest);err!=nil{return err}
 	if err:=regularRootOwned(kernel);err!=nil{return fmt.Errorf("kernel image rejected: %w",err)}
 	if err:=regularRootOwned(baseImage);err!=nil{return fmt.Errorf("root filesystem image rejected: %w",err)}
 	meta,err:=r.makeMeta(req,id);if err!=nil{return err}
@@ -846,7 +846,7 @@ func (r *LinuxRuntime) SweepExpired()error{
 	}
 	if len(errs)>0{return errors.Join(errs...)};return nil
 }
-func verifyImageDigest(path,digest string)error{f,e:=os.Open(path);if e!=nil{return e};defer f.Close();h:=sha256.New();if _,e=io.Copy(h,f);e!=nil{return e};if "sha256:"+hex.EncodeToString(h.Sum(nil))!=digest{return errors.New("worker image bytes do not match the requested immutable SHA-256 digest")};return nil}
+func verifyImageDigest(ctx context.Context,path,digest string)error{f,e:=os.Open(path);if e!=nil{return e};defer f.Close();h:=sha256.New();if _,e=copyWithContext(ctx,h,f);e!=nil{return fmt.Errorf("verify immutable worker image digest: %w",e)};if "sha256:"+hex.EncodeToString(h.Sum(nil))!=digest{return errors.New("worker image bytes do not match the requested immutable SHA-256 digest")};return nil}
 func pathExists(path string) (bool, error) {
 	_, err := os.Stat(path)
 	if os.IsNotExist(err) {
