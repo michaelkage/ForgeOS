@@ -122,6 +122,8 @@ func isForbiddenEgress(p netip.Prefix) bool {
 
 func (r *LinuxRuntime) Provision(req ProvisionRequest,id string) error {
 	r.mu.Lock();defer r.mu.Unlock()
+	provisionCtx, cancelProvision := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancelProvision()
 	if !instancePattern.MatchString(id){return errors.New("invalid instance ID")}
 	if err:=validateRequest(req);err!=nil{return err}
 	if err:=r.verifyResourceCapacity(req.Resources);err!=nil{return err}
@@ -146,10 +148,10 @@ func (r *LinuxRuntime) Provision(req ProvisionRequest,id string) error {
 	meta.Resources=req.Resources;meta.EgressPolicyID=req.EgressPolicyID
 	if err:=os.MkdirAll(filepath.Join(r.cfg.StateDir,id),0700);err!=nil{return err}
 	if err:=r.writeMeta(meta);err!=nil{_ = os.RemoveAll(filepath.Join(r.cfg.StateDir,id));return err}
-	if err:=r.createEncryptedDisk(meta,req.Resources.DiskGiB,baseImage);err!=nil{return rollback(err)}
-	if err:=r.createCgroup(meta,req.Resources);err!=nil{return rollback(err)}
-	if err:=r.setupNetwork(meta,cidrs);err!=nil{return rollback(err)}
-	if err:=r.launchFirecracker(meta,req,kernel);err!=nil{return rollback(err)}
+	if err:=r.createEncryptedDisk(provisionCtx,meta,req.Resources.DiskGiB,baseImage);err!=nil{return rollback(err)}
+	if err:=provisionCtx.Err();err!=nil{return rollback(fmt.Errorf("provisioning deadline exceeded before cgroup setup: %w",err))};if err:=r.createCgroup(meta,req.Resources);err!=nil{return rollback(err)}
+	if err:=r.setupNetwork(provisionCtx,meta,cidrs);err!=nil{return rollback(err)}
+	if err:=r.launchFirecracker(provisionCtx,meta,req,kernel);err!=nil{return rollback(err)}
 	pid,err:=r.findFirecrackerPID(meta);if err!=nil{return rollback(err)};meta.FirecrackerPID=pid;if err:=r.writeMeta(meta);err!=nil{return rollback(err)}
 	if err:=r.sendBootstrap(meta,req);err!=nil{return rollback(err)}
 	meta.Phase="running";if err:=r.writeMeta(meta);err!=nil{return rollback(err)}
@@ -344,17 +346,17 @@ func (r *LinuxRuntime) createCgroup(m runtimeMeta,res Resources)error{
 	return nil
 }
 
-func (r *LinuxRuntime) createEncryptedDisk(m runtimeMeta,diskGiB int,baseImage string)error{
+func (r *LinuxRuntime) createEncryptedDisk(ctx context.Context,m runtimeMeta,diskGiB int,baseImage string)error{
 	f,err:=os.OpenFile(m.DiskPath,os.O_CREATE|os.O_EXCL|os.O_RDWR,0600);if err!=nil{return err}
-	if err=f.Truncate(int64(diskGiB)*1024*1024*1024);err!=nil{_ = f.Close();return err};_ = f.Close();if err:=run(context.Background(),"/usr/bin/fallocate","-l",strconv.FormatInt(int64(diskGiB)*1024*1024*1024,10),m.DiskPath);err!=nil{return fmt.Errorf("reserve physical encrypted disk capacity: %w",err)}
+	if err=f.Truncate(int64(diskGiB)*1024*1024*1024);err!=nil{_ = f.Close();return err};_ = f.Close();if err:=run(ctx,"/usr/bin/fallocate","-l",strconv.FormatInt(int64(diskGiB)*1024*1024*1024,10),m.DiskPath);err!=nil{return fmt.Errorf("reserve physical encrypted disk capacity: %w",err)}
 	key:=make([]byte,64);if _,err:=rand.Read(key);err!=nil{return err};defer func(){for i:=range key{key[i]=0}}()
-	if err:=runInput(context.Background(),"/usr/sbin/cryptsetup",key,"luksFormat","--batch-mode","--type","luks2","--key-file","-",m.DiskPath);err!=nil{return fmt.Errorf("encrypt ephemeral disk: %w",err)}
-	if err:=runInput(context.Background(),"/usr/sbin/cryptsetup",key,"open","--key-file","-",m.DiskPath,m.Mapper);err!=nil{return err}
+	if err:=runInput(ctx,"/usr/sbin/cryptsetup",key,"luksFormat","--batch-mode","--type","luks2","--key-file","-",m.DiskPath);err!=nil{return fmt.Errorf("encrypt ephemeral disk: %w",err)}
+	if err:=runInput(ctx,"/usr/sbin/cryptsetup",key,"open","--key-file","-",m.DiskPath,m.Mapper);err!=nil{return err}
 	m.Opened=true
 	device:=filepath.Join("/dev/mapper",m.Mapper)
-	if err:=run(context.Background(),"/usr/sbin/mkfs.ext4","-F","-m","0",device);err!=nil{return err}
+	if err:=run(ctx,"/usr/sbin/mkfs.ext4","-F","-m","0",device);err!=nil{return err}
 	if err:=os.MkdirAll(m.JailDir,0700);err!=nil{return err}
-	if err:=run(context.Background(),"/usr/bin/mount",device,m.JailDir);err!=nil{return err}
+	if err:=run(ctx,"/usr/bin/mount",device,m.JailDir);err!=nil{return err}
 	m.Mounted=true
 	root:=filepath.Join(m.JailDir,"root")
 	for _,p:=range []string{root,filepath.Join(root,"boot"),filepath.Join(root,"run"),filepath.Join(root,"var"),filepath.Join(root,"var/lib"),filepath.Join(root,"var/lib/forgeos")}{if err:=os.MkdirAll(p,0750);err!=nil{return err};if err:=os.Chown(p,m.UID,m.GID);err!=nil{return err}}
@@ -369,24 +371,24 @@ func (r *LinuxRuntime) createEncryptedDisk(m runtimeMeta,diskGiB int,baseImage s
 	workspacePath:=filepath.Join(root,"var/lib/forgeos/workspace.ext4")
 	workspace,err:=os.OpenFile(workspacePath,os.O_CREATE|os.O_EXCL|os.O_RDWR,0600);if err!=nil{return err}
 	if err=workspace.Truncate(workspaceBytes);err!=nil{_ = workspace.Close();return err};if err=workspace.Close();err!=nil{return err}
-	if err:=run(context.Background(),"/usr/sbin/mkfs.ext4","-F","-m","0",workspacePath);err!=nil{return fmt.Errorf("format encrypted guest workspace: %w",err)}
+	if err:=run(ctx,"/usr/sbin/mkfs.ext4","-F","-m","0",workspacePath);err!=nil{return fmt.Errorf("format encrypted guest workspace: %w",err)}
 	if err:=os.Chown(workspacePath,m.UID,m.GID);err!=nil{return err}
 	return nil
 }
 
-func (r *LinuxRuntime) setupNetwork(m runtimeMeta,cidrs []string)error{
-	if err:=run(context.Background(),"/usr/sbin/ip","netns","add",m.NetNS);err!=nil{return err}
-	if err:=run(context.Background(),"/usr/sbin/ip","link","add",m.HostVeth,"type","veth","peer","name",m.GuestVeth);err!=nil{return err}
-	if err:=run(context.Background(),"/usr/sbin/ip","link","set",m.GuestVeth,"netns",m.NetNS);err!=nil{return err}
-	if err:=run(context.Background(),"/usr/sbin/ip","addr","add",m.HostVethIP+"/30","dev",m.HostVeth);err!=nil{return err}
-	if err:=run(context.Background(),"/usr/sbin/ip","link","set",m.HostVeth,"up");err!=nil{return err}
-	ns:=func(args ...string)error{return run(context.Background(),"/usr/sbin/ip",append([]string{"netns","exec",m.NetNS,"ip"},args...)...)}
+func (r *LinuxRuntime) setupNetwork(ctx context.Context,m runtimeMeta,cidrs []string)error{
+	if err:=run(ctx,"/usr/sbin/ip","netns","add",m.NetNS);err!=nil{return err}
+	if err:=run(ctx,"/usr/sbin/ip","link","add",m.HostVeth,"type","veth","peer","name",m.GuestVeth);err!=nil{return err}
+	if err:=run(ctx,"/usr/sbin/ip","link","set",m.GuestVeth,"netns",m.NetNS);err!=nil{return err}
+	if err:=run(ctx,"/usr/sbin/ip","addr","add",m.HostVethIP+"/30","dev",m.HostVeth);err!=nil{return err}
+	if err:=run(ctx,"/usr/sbin/ip","link","set",m.HostVeth,"up");err!=nil{return err}
+	ns:=func(args ...string)error{return run(ctx,"/usr/sbin/ip",append([]string{"netns","exec",m.NetNS,"ip"},args...)...)}
 	if err:=ns("link","set","lo","up");err!=nil{return err}
 	if err:=ns("addr","add",m.GuestVethIP+"/30","dev",m.GuestVeth);err!=nil{return err}
 	if err:=ns("link","set",m.GuestVeth,"up");err!=nil{return err}
 	if err:=ns("route","add","default","via",m.HostVethIP);err!=nil{return err}
-	if err:=run(context.Background(),"/usr/sbin/ip","netns","exec",m.NetNS,"sysctl","-w","net.ipv4.ip_forward=1");err!=nil{return err}
-	if err:=run(context.Background(),"/usr/sbin/ip","netns","exec",m.NetNS,"ip","tuntap","add","dev",m.Tap,"mode","tap","user",strconv.Itoa(m.UID));err!=nil{return err}
+	if err:=run(ctx,"/usr/sbin/ip","netns","exec",m.NetNS,"sysctl","-w","net.ipv4.ip_forward=1");err!=nil{return err}
+	if err:=run(ctx,"/usr/sbin/ip","netns","exec",m.NetNS,"ip","tuntap","add","dev",m.Tap,"mode","tap","user",strconv.Itoa(m.UID));err!=nil{return err}
 	if err:=ns("addr","add",m.GatewayIP+"/30","dev",m.Tap);err!=nil{return err}
 	if err:=ns("link","set",m.Tap,"up");err!=nil{return err}
 	if err:=os.WriteFile("/proc/sys/net/ipv4/ip_forward",[]byte("1"),0644);err!=nil{return err}
@@ -397,30 +399,30 @@ func (r *LinuxRuntime) setupNetwork(m runtimeMeta,cidrs []string)error{
 	for _,ip:=range r.cfg.DNSResolvers{host.WriteString("iifname \""+m.HostVeth+"\" ip daddr "+ip+" udp dport 53 accept; iifname \""+m.HostVeth+"\" ip daddr "+ip+" tcp dport 53 accept; ")}
 	host.WriteString("iifname \""+m.HostVeth+"\" drop; oifname \""+m.HostVeth+"\" ct state established,related accept; } }\n")
 	host.WriteString("table ip "+m.NATTable+" { chain postrouting { type nat hook postrouting priority srcnat; policy accept; ip saddr "+m.NetworkCIDR+" masquerade; } }\n")
-	if err:=runInput(context.Background(),"/usr/sbin/nft",[]byte(host.String()),"-f","-");err!=nil{return err}
+	if err:=runInput(ctx,"/usr/sbin/nft",[]byte(host.String()),"-f","-");err!=nil{return err}
 	var inside strings.Builder
 	inside.WriteString("table inet forgeos_guest { chain input { type filter hook input priority -300; policy accept; iifname \""+m.Tap+"\" drop; } chain forward { type filter hook forward priority -300; policy drop; ")
 	for _,cidr:=range allow{inside.WriteString("iifname \""+m.Tap+"\" oifname \""+m.GuestVeth+"\" ip daddr "+cidr+" tcp dport 443 accept; ")}
 	for _,ip:=range r.cfg.DNSResolvers{inside.WriteString("iifname \""+m.Tap+"\" oifname \""+m.GuestVeth+"\" ip daddr "+ip+" udp dport 53 accept; iifname \""+m.Tap+"\" oifname \""+m.GuestVeth+"\" ip daddr "+ip+" tcp dport 53 accept; ")}
 	inside.WriteString("iifname \""+m.Tap+"\" drop; oifname \""+m.Tap+"\" ct state established,related accept; } }\n")
-	return runInput(context.Background(),"/usr/sbin/ip",[]byte(inside.String()),"netns","exec",m.NetNS,"nft","-f","-")
+	return runInput(ctx,"/usr/sbin/ip",[]byte(inside.String()),"netns","exec",m.NetNS,"nft","-f","-")
 }
 
-func (r *LinuxRuntime) launchFirecracker(m runtimeMeta,req ProvisionRequest,kernel string)error{
+func (r *LinuxRuntime) launchFirecracker(ctx context.Context,m runtimeMeta,req ProvisionRequest,kernel string)error{
 	kernelTarget:=filepath.Join(m.RootDir,"boot/vmlinux")
 	src,err:=os.Open(kernel);if err!=nil{return err};defer src.Close()
 	dst,err:=os.OpenFile(kernelTarget,os.O_CREATE|os.O_EXCL|os.O_WRONLY,0500);if err!=nil{return err}
 	_,e:=io.Copy(dst,src);ce:=dst.Close();if e!=nil{return e};if ce!=nil{return ce}
 	if err:=os.Chown(kernelTarget,m.UID,m.GID);err!=nil{return err}
-	if err:=run(context.Background(),"/usr/bin/setfacl","-m","u:"+strconv.Itoa(m.UID)+":rw","/dev/kvm");err!=nil{return err}
+	if err:=run(ctx,"/usr/bin/setfacl","-m","u:"+strconv.Itoa(m.UID)+":rw","/dev/kvm");err!=nil{return err}
 	apiSocket:=filepath.Join(m.RootDir,"run/firecracker.socket")
 	args:=[]string{"--id",m.ID,"--exec-file",r.cfg.FirecrackerPath,"--uid",strconv.Itoa(m.UID),"--gid",strconv.Itoa(m.GID),"--chroot-base-dir",r.cfg.ChrootBase,"--cgroup-version","2","--parent-cgroup",filepath.Join(r.cfg.CgroupParent,m.ID),"--netns","/run/netns/"+m.NetNS,"--resource-limit","no-file=4096","--resource-limit","fsize="+strconv.FormatInt(int64(req.Resources.DiskGiB)*1024*1024*1024,10),"--new-pid-ns","--","--api-sock","/run/firecracker.socket"}
-	cmd:=exec.Command(r.cfg.JailerPath,args...)
+	cmd:=exec.CommandContext(ctx,r.cfg.JailerPath,args...)
 	cmd.Env=[]string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin","LANG=C","LC_ALL=C"}
 	cmd.Stdout=io.Discard;cmd.Stderr=io.Discard
 	if err:=cmd.Start();err!=nil{return fmt.Errorf("start Firecracker jailer: %w",err)}
 	go func(){_ = cmd.Wait()}()
-	if err:=waitForSocket(apiSocket,10*time.Second);err!=nil{_ = cmd.Process.Kill();return err}
+	if err:=waitForSocketContext(ctx,apiSocket,10*time.Second);err!=nil{_ = cmd.Process.Kill();return err}
 	api:=newUnixAPI(apiSocket)
 	machine:=map[string]any{"vcpu_count":req.Resources.CPUCores,"mem_size_mib":req.Resources.MemoryMiB,"smt":false}
 	boot:=map[string]any{"kernel_image_path":"/boot/vmlinux","boot_args":fmt.Sprintf("reboot=k panic=1 pci=off 8250.nr_uarts=0 loglevel=1 ip=%s::%s:255.255.255.252::eth0:off",m.GuestIP,m.GatewayIP)}
@@ -896,7 +898,8 @@ func (r *LinuxRuntime) writeMeta(m runtimeMeta) error {
 }
 func (r *LinuxRuntime) readMeta(id string)(runtimeMeta,error){if !instancePattern.MatchString(id){return runtimeMeta{},errors.New("invalid instance ID")};b,e:=os.ReadFile(filepath.Join(r.cfg.StateDir,id,"runtime.json"));if e!=nil{return runtimeMeta{},e};var m runtimeMeta;e=json.Unmarshal(b,&m);return m,e}
 
-func waitForSocket(path string,d time.Duration)error{until:=time.Now().Add(d);for time.Now().Before(until){if st,e:=os.Stat(path);e==nil&&st.Mode()&os.ModeSocket!=0{return nil};time.Sleep(50*time.Millisecond)};return errors.New("Firecracker API socket did not become ready")}
+func waitForSocket(path string,d time.Duration)error{return waitForSocketContext(context.Background(),path,d)}
+func waitForSocketContext(ctx context.Context,path string,d time.Duration)error{timer:=time.NewTimer(d);defer timer.Stop();ticker:=time.NewTicker(50*time.Millisecond);defer ticker.Stop();for{if err:=ctx.Err();err!=nil{return fmt.Errorf("Firecracker API socket wait cancelled: %w",err)};if st,e:=os.Stat(path);e==nil&&st.Mode()&os.ModeSocket!=0{return nil};select{case <-ctx.Done():return fmt.Errorf("Firecracker API socket wait cancelled: %w",ctx.Err());case <-timer.C:return errors.New("Firecracker API socket did not become ready");case <-ticker.C:}}}
 type unixAPI struct{client *http.Client}
 func newUnixAPI(path string)*unixAPI{tr:=&http.Transport{DialContext:func(ctx context.Context,_,_ string)(net.Conn,error){return (&net.Dialer{Timeout:2*time.Second}).DialContext(ctx,"unix",path)}};return &unixAPI{client:&http.Client{Transport:tr,Timeout:3*time.Second}}}
 func (u *unixAPI) Put(path string,v any)error{b,e:=json.Marshal(v);if e!=nil{return e};req,e:=http.NewRequest(http.MethodPut,"http://localhost"+path,bytes.NewReader(b));if e!=nil{return e};req.Header.Set("Content-Type","application/json");resp,e:=u.client.Do(req);if e!=nil{return e};defer resp.Body.Close();if resp.StatusCode<200||resp.StatusCode>=300{body,_:=io.ReadAll(io.LimitReader(resp.Body,2048));return fmt.Errorf("Firecracker API %s returned %d: %s",path,resp.StatusCode,strings.TrimSpace(string(body)))};return nil}
