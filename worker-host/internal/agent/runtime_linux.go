@@ -178,12 +178,12 @@ func (r *LinuxRuntime) Inspect(id string)(string,error){
 		return "unknown",err
 	}
 	if meta.Phase!="running"||r.terminating[id]{return "unknown",nil}
-	if time.Now().After(meta.Deadline){meta.Phase="terminating";r.terminating[id]=true;_ = r.writeMeta(meta);if err:=r.cleanup(meta);err!=nil{return "unknown",err};return "stopped",nil}
+	if time.Now().After(meta.Deadline){meta.Phase="terminating";r.terminating[id]=true;if err:=r.writeMeta(meta);err!=nil{return "unknown",fmt.Errorf("persist teardown intent: %w",err)};if err:=r.cleanup(meta);err!=nil{return "unknown",err};return "stopped",nil}
 	procs,err:=os.ReadFile(filepath.Join(meta.CgroupPath,"cgroup.procs"));if err!=nil{return "unknown",err}
-	if len(bytes.TrimSpace(procs))==0{meta.Phase="terminating";r.terminating[id]=true;_ = r.writeMeta(meta);if err:=r.cleanup(meta);err!=nil{return "unknown",err};return "stopped",nil}
+	if len(bytes.TrimSpace(procs))==0{meta.Phase="terminating";r.terminating[id]=true;if err:=r.writeMeta(meta);err!=nil{return "unknown",fmt.Errorf("persist teardown intent: %w",err)};if err:=r.cleanup(meta);err!=nil{return "unknown",err};return "stopped",nil}
 	state,err:=r.firecrackerState(meta);if err!=nil{return "unknown",nil}
 	if state=="Running"{return "running",nil}
-	meta.Phase="terminating";r.terminating[id]=true;_ = r.writeMeta(meta);if err:=r.cleanup(meta);err!=nil{return "unknown",err};return "stopped",nil
+	meta.Phase="terminating";r.terminating[id]=true;if err:=r.writeMeta(meta);err!=nil{return "unknown",fmt.Errorf("persist teardown intent: %w",err)};if err:=r.cleanup(meta);err!=nil{return "unknown",err};return "stopped",nil
 }
 
 func (r *LinuxRuntime) Terminate(id string)error{
@@ -197,7 +197,7 @@ func (r *LinuxRuntime) Terminate(id string)error{
 	}
 	if err!=nil{return err}
 	meta.Phase="terminating";r.terminating[id]=true
-	if err:=r.writeMeta(meta);err!=nil{return errors.Join(err,r.cleanup(meta))}
+	if err:=r.writeMeta(meta);err!=nil{return fmt.Errorf("persist termination intent: %w",err)}
 	if err:=r.cleanup(meta);err!=nil{return err}
 	return nil
 }
@@ -695,7 +695,7 @@ func (r *LinuxRuntime) SweepExpired()error{
 		if m.Phase=="running"&&!r.terminating[m.ID]&&!time.Now().After(m.Deadline){
 			if time.Since(r.verifiedAt[m.ID])>=5*time.Second{
 				verifyErr:=r.verifyFirecrackerInCgroup(m);if verifyErr==nil{verifyErr=r.verifyCgroupLimits(m)};if verifyErr==nil{verifyErr=r.verifyNetworkIsolation(m)}
-				if verifyErr!=nil{m.Phase="terminating";r.terminating[m.ID]=true;_ = r.writeMeta(m);if e=r.cleanup(m);e!=nil{errs=append(errs,e)};errs=append(errs,fmt.Errorf("VM %s isolation drift: %w",m.ID,verifyErr));continue}
+				if verifyErr!=nil{m.Phase="terminating";r.terminating[m.ID]=true;if e=r.writeMeta(m);e!=nil{errs=append(errs,fmt.Errorf("persist isolation-drift teardown intent for %s: %w",m.ID,e))}else if e=r.cleanup(m);e!=nil{errs=append(errs,fmt.Errorf("teardown VM %s after isolation drift: %w",m.ID,e))};errs=append(errs,fmt.Errorf("VM %s isolation drift: %w",m.ID,verifyErr));continue}
 				r.verifiedAt[m.ID]=time.Now()
 			}
 			continue
