@@ -135,7 +135,14 @@ func (r *LinuxRuntime) Provision(req ProvisionRequest,id string) error {
 	if err:=regularRootOwned(baseImage);err!=nil{return fmt.Errorf("root filesystem image rejected: %w",err)}
 	meta,err:=r.makeMeta(req,id);if err!=nil{return err}
 	meta.Phase="provisioning"
-	rollback:=func(cause error)error{meta.Phase="terminating";r.terminating[id]=true;_ = r.writeMeta(meta);cleanupErr:=r.cleanup(meta);return errors.Join(cause,cleanupErr)}
+	rollback:=func(cause error)error{
+		meta.Phase="terminating"
+		r.terminating[id]=true
+		if persistErr:=r.writeMeta(meta);persistErr!=nil {
+			return errors.Join(cause,fmt.Errorf("persist rollback teardown intent: %w",persistErr))
+		}
+		return errors.Join(cause,r.cleanup(meta))
+	}
 	meta.Resources=req.Resources;meta.EgressPolicyID=req.EgressPolicyID
 	if err:=os.MkdirAll(filepath.Join(r.cfg.StateDir,id),0700);err!=nil{return err}
 	if err:=r.writeMeta(meta);err!=nil{_ = os.RemoveAll(filepath.Join(r.cfg.StateDir,id));return err}
@@ -478,20 +485,29 @@ func (r *LinuxRuntime) cleanup(m runtimeMeta) error {
 			b,_:=os.ReadFile(cgroupProcs);for _,line:=range strings.Fields(string(b)){pid,_:=strconv.Atoi(line);if pid>1{_ = syscall.Kill(pid,syscall.SIGKILL)}}
 		}
 		deadline:=time.Now().Add(15*time.Second)
-		for time.Now().Before(deadline){b,e:=os.ReadFile(cgroupProcs);if e!=nil||len(bytes.TrimSpace(b))==0{break};time.Sleep(100*time.Millisecond)}
+		if ctxDeadline,ok:=ctx.Deadline();ok&&ctxDeadline.Before(deadline){deadline=ctxDeadline}
+		for time.Now().Before(deadline){
+			b,e:=os.ReadFile(cgroupProcs);if e!=nil||len(bytes.TrimSpace(b))==0{break}
+			select{case <-ctx.Done():return fmt.Errorf("VM cgroup termination deadline exceeded: %w",ctx.Err());case <-time.After(100*time.Millisecond):}
+		}
 		if cleanupErr:=killRemainingCgroupProcesses(ctx, cgroupProcs);cleanupErr!=nil{return cleanupErr}
 	}
 	if m.FirecrackerPID>1&&r.processMatchesInstance(m,m.FirecrackerPID){
 		_ = syscall.Kill(m.FirecrackerPID,syscall.SIGKILL)
-		deadline:=time.Now().Add(5*time.Second);for time.Now().Before(deadline)&&r.processMatchesInstance(m,m.FirecrackerPID){time.Sleep(50*time.Millisecond)}
+		deadline:=time.Now().Add(5*time.Second)
+		if ctxDeadline,ok:=ctx.Deadline();ok&&ctxDeadline.Before(deadline){deadline=ctxDeadline}
+		for time.Now().Before(deadline)&&r.processMatchesInstance(m,m.FirecrackerPID){
+			select{case <-ctx.Done():return fmt.Errorf("Firecracker process teardown deadline exceeded: %w",ctx.Err());case <-time.After(50*time.Millisecond):}
+		}
 		if r.processMatchesInstance(m,m.FirecrackerPID){return errors.New("Firecracker VMM remains alive after teardown signal")}
 	}
 	if err:=killKvmPitThreadsForCgroup(targetPIDs);err!=nil{return err}
 	if exists,e:=nftTableExistsContext(ctx,"inet",m.PolicyTable);e!=nil{return e}else if exists{if e=run(ctx,"/usr/sbin/nft","delete","table","inet",m.PolicyTable);e!=nil{return fmt.Errorf("remove VM egress filter: %w",e)}}
-	if exists,e:=nftTableExistsContext(ctx,"ip",m.NATTable);e!=nil{return e}else if exists{if e=run(context.Background(),"/usr/sbin/nft","delete","table","ip",m.NATTable);e!=nil{return fmt.Errorf("remove VM NAT rules: %w",e)}}
-	if exists,e:=nftTableExists("inet",m.PolicyTable);e!=nil{return e}else if exists{return errors.New("VM egress filter remains after teardown")}
-	if exists,e:=nftTableExists("ip",m.NATTable);e!=nil{return e}else if exists{return errors.New("VM NAT rules remain after teardown")}
+	if exists,e:=nftTableExistsContext(ctx,"ip",m.NATTable);e!=nil{return e}else if exists{if e=run(ctx,"/usr/sbin/nft","delete","table","ip",m.NATTable);e!=nil{return fmt.Errorf("remove VM NAT rules: %w",e)}}
+	if exists,e:=nftTableExistsContext(ctx,"inet",m.PolicyTable);e!=nil{return e}else if exists{return errors.New("VM egress filter remains after teardown")}
+	if exists,e:=nftTableExistsContext(ctx,"ip",m.NATTable);e!=nil{return e}else if exists{return errors.New("VM NAT rules remain after teardown")}
 	if exists,e:=ipLinkExistsContext(ctx,m.HostVeth);e!=nil{return e}else if exists{if e=run(ctx,"/usr/sbin/ip","link","delete",m.HostVeth);e!=nil{return fmt.Errorf("remove VM host veth: %w",e)}}
+	if err:=ctx.Err();err!=nil{return fmt.Errorf("VM teardown deadline exceeded before storage cleanup: %w",err)}
 	mounted,e:=isMountPoint(m.JailDir);if e!=nil{return e};if mounted{if e=run(ctx,"/usr/bin/umount",m.JailDir);e!=nil{return fmt.Errorf("unmount encrypted VM storage: %w",e)}}
 	mounted,e=isMountPoint(m.JailDir);if e!=nil{return e};if mounted{return errors.New("encrypted VM storage remains mounted after teardown")}
 	if _,e:=os.Stat(filepath.Join("/dev/mapper",m.Mapper));e==nil{if e=run(ctx,"/usr/sbin/cryptsetup","close",m.Mapper);e!=nil{return fmt.Errorf("close encrypted VM storage: %w",e)}}
@@ -501,9 +517,9 @@ func (r *LinuxRuntime) cleanup(m runtimeMeta) error {
 	acl,aclErr:=runOutputContext(ctx,"/usr/bin/getfacl","-cp","/dev/kvm");if aclErr!=nil{return fmt.Errorf("inspect KVM device ACL: %w",aclErr)}
 	entry:="user:"+strconv.Itoa(m.UID)+":"
 	if strings.Contains(string(acl),entry){if e=run(ctx,"/usr/bin/setfacl","-x","u:"+strconv.Itoa(m.UID),"/dev/kvm");e!=nil{return fmt.Errorf("remove KVM device ACL: %w",e)};acl,aclErr=runOutput("/usr/bin/getfacl","-cp","/dev/kvm");if aclErr!=nil||strings.Contains(string(acl),entry){return errors.New("per-VM KVM device ACL remains after teardown")}}
-	if _,e:=os.Stat(filepath.Join("/run/netns",m.NetNS));e==nil{if e=run(context.Background(),"/usr/sbin/ip","netns","delete",m.NetNS);e!=nil{return fmt.Errorf("remove VM network namespace: %w",e)}}
+	if _,e:=os.Stat(filepath.Join("/run/netns",m.NetNS));e==nil{if e=run(ctx,"/usr/sbin/ip","netns","delete",m.NetNS);e!=nil{return fmt.Errorf("remove VM network namespace: %w",e)}}
 	if _,e:=os.Stat(filepath.Join("/run/netns",m.NetNS));e==nil{return errors.New("VM network namespace remains after teardown")}
-	if exists,e:=ipLinkExists(m.HostVeth);e!=nil{return e}else if exists{return errors.New("VM host network interface remains after teardown")}
+	if exists,e:=ipLinkExistsContext(ctx,m.HostVeth);e!=nil{return e}else if exists{return errors.New("VM host network interface remains after teardown")}
 	if mounted,e:=isMountPoint(m.JailDir);e!=nil{return e}else if mounted{return errors.New("encrypted VM storage remains mounted after teardown")}
 	if _,e:=os.Stat(m.JailDir);e==nil{if e=os.RemoveAll(m.JailDir);e!=nil{return e}}
 	statePath:=filepath.Join(r.cfg.StateDir,m.ID);if err:=os.RemoveAll(statePath);err!=nil{return err};if _,err:=os.Stat(statePath);!os.IsNotExist(err){return errors.New("ephemeral VM state remains after teardown")}
