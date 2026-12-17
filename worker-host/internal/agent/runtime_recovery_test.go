@@ -91,3 +91,44 @@ func TestWriteMetaAtomicallyPersistsAndRejectsSymlinkTemporaryFile(t *testing.T)
 		t.Fatalf("temporary metadata file remains after atomic replacement: %v", err)
 	}
 }
+
+
+func TestMakeMetaFailsClosedOnOrphanedAllocationDirectory(t *testing.T) {
+	stateDir := t.TempDir()
+	orphanID := "fc-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	if err := os.Mkdir(filepath.Join(stateDir, orphanID), 0700); err != nil {
+		t.Fatal(err)
+	}
+	runtime := &LinuxRuntime{cfg: LinuxConfig{
+		StateDir: stateDir,
+		ChrootBase: t.TempDir(),
+		VMMUIDBase: 30000,
+		VMMGIDBase: 30000,
+	}}
+	_, err := runtime.makeMeta(ProvisionRequest{}, "fc-ffffffffffffffffffffffffffffffff")
+	if err == nil {
+		t.Fatal("expected allocation to fail when an existing VM directory has no metadata")
+	}
+}
+
+func TestMakeMetaFailsClosedOnCorruptAllocationMetadata(t *testing.T) {
+	stateDir := t.TempDir()
+	orphanID := "fc-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	instanceDir := filepath.Join(stateDir, orphanID)
+	if err := os.Mkdir(instanceDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(instanceDir, "runtime.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runtime := &LinuxRuntime{cfg: LinuxConfig{
+		StateDir: stateDir,
+		ChrootBase: t.TempDir(),
+		VMMUIDBase: 30000,
+		VMMGIDBase: 30000,
+	}}
+	_, err := runtime.makeMeta(ProvisionRequest{}, "fc-ffffffffffffffffffffffffffffffff")
+	if err == nil {
+		t.Fatal("expected allocation to fail when existing VM metadata is corrupt")
+	}
+}
