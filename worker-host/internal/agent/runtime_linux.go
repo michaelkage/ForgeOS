@@ -153,7 +153,7 @@ func (r *LinuxRuntime) Provision(req ProvisionRequest,id string) error {
 	if err:=r.setupNetwork(provisionCtx,meta,cidrs);err!=nil{return rollback(err)}
 	if err:=r.launchFirecracker(provisionCtx,meta,req,kernel);err!=nil{return rollback(err)}
 	pid,err:=r.findFirecrackerPID(meta);if err!=nil{return rollback(err)};meta.FirecrackerPID=pid;if err:=r.writeMeta(meta);err!=nil{return rollback(err)}
-	if err:=r.sendBootstrap(meta,req);err!=nil{return rollback(err)}
+	if err:=provisionCtx.Err();err!=nil{return rollback(fmt.Errorf("provisioning deadline exceeded before guest bootstrap: %w",err))};if err:=r.sendBootstrap(provisionCtx,meta,req);err!=nil{return rollback(err)}
 	meta.Phase="running";if err:=r.writeMeta(meta);err!=nil{return rollback(err)}
 	profile:=IsolationProfile{
 		FirecrackerMicroVM:true,DedicatedKernel:true,Jailer:true,NonRootVMM:true,NoHostMounts:true,
@@ -430,12 +430,12 @@ func (r *LinuxRuntime) launchFirecracker(ctx context.Context,m runtimeMeta,req P
 	network:=map[string]any{"iface_id":"eth0","guest_mac":guestMAC(m.ID),"host_dev_name":m.Tap}
 	vsock:=map[string]any{"guest_cid":3,"uds_path":"/run/forgeos-vsock.sock"}
 	workspace:=map[string]any{"drive_id":"workspace","path_on_host":"/var/lib/forgeos/workspace.ext4","is_root_device":false,"is_read_only":false}
-	for path,value:=range map[string]any{"/machine-config":machine,"/boot-source":boot,"/drives/rootfs":drive,"/drives/workspace":workspace,"/network-interfaces/eth0":network,"/vsock":vsock}{if err:=api.Put(path,value);err!=nil{_ = cmd.Process.Kill();return fmt.Errorf("configure Firecracker %s: %w",path,err)}}
-	if err:=api.Put("/actions",map[string]any{"action_type":"InstanceStart"});err!=nil{_ = cmd.Process.Kill();return err}
+	for path,value:=range map[string]any{"/machine-config":machine,"/boot-source":boot,"/drives/rootfs":drive,"/drives/workspace":workspace,"/network-interfaces/eth0":network,"/vsock":vsock}{if err:=api.PutContext(ctx,path,value);err!=nil{_ = cmd.Process.Kill();return fmt.Errorf("configure Firecracker %s: %w",path,err)}}
+	if err:=api.PutContext(ctx,"/actions",map[string]any{"action_type":"InstanceStart"});err!=nil{_ = cmd.Process.Kill();return err}
 	return nil
 }
 
-func (r *LinuxRuntime) sendBootstrap(m runtimeMeta,req ProvisionRequest)error{
+func (r *LinuxRuntime) sendBootstrap(ctx context.Context,m runtimeMeta,req ProvisionRequest)error{
 	nonce,nonceErr:=randomUUID();if nonceErr!=nil{return nonceErr};issued:=time.Now().UTC();workerID:=req.WorkerID;if workerID==""{workerID=r.cfg.WorkerID};if !workerPattern.MatchString(workerID){return errors.New("invalid guest worker identity")};payload:=map[string]any{"schemaVersion":1,"jobId":req.JobID,"attempt":req.Attempt,"workerId":workerID,"architecture":req.Architecture,"imageDigest":req.ImageDigest,"resources":req.Resources,"apiBaseUrl":r.cfg.BootstrapAPIBaseURL,"bootstrapCredential":req.BootstrapCredential,"nonce":nonce,"issuedAt":issued,"expiresAt":issued.Add(180*time.Second)}
 	// The guest verifies the Ed25519 signature using the pinned host key embedded in its immutable image.
 	sig,err:=r.SignBootstrap(payload);if err!=nil{return err}
@@ -444,20 +444,22 @@ func (r *LinuxRuntime) sendBootstrap(m runtimeMeta,req ProvisionRequest)error{
 	if len(data)>64*1024{return errors.New("bootstrap envelope too large")}
 	deadline:=time.Now().Add(60*time.Second)
 	for time.Now().Before(deadline){
-		conn,err:=net.DialTimeout("unix",filepath.Join(m.RootDir,"run/forgeos-vsock.sock"),2*time.Second)
+		if err:=ctx.Err();err!=nil{return fmt.Errorf("guest bootstrap cancelled: %w",err)}
+		dialer:=net.Dialer{Timeout:2*time.Second};conn,err:=dialer.DialContext(ctx,"unix",filepath.Join(m.RootDir,"run/forgeos-vsock.sock"))
 		if err==nil{
 			_ = conn.SetDeadline(time.Now().Add(5*time.Second))
 			if _,err=fmt.Fprintf(conn,"CONNECT %d\n",r.cfg.VsockPort);err==nil{
 				line,readErr:=bufio.NewReader(conn).ReadString('\n')
-				if readErr!=nil||!strings.HasPrefix(line,"OK"){_ = conn.Close();time.Sleep(250*time.Millisecond);continue}
+				if readErr!=nil||!strings.HasPrefix(line,"OK"){_ = conn.Close();select{case <-ctx.Done():return fmt.Errorf("guest bootstrap cancelled: %w",ctx.Err());case <-time.After(250*time.Millisecond):};continue}
 				var hdr [4]byte;hdr[0]=byte(len(data)>>24);hdr[1]=byte(len(data)>>16);hdr[2]=byte(len(data)>>8);hdr[3]=byte(len(data))
 				_,err=io.Copy(conn,bytes.NewReader(append(hdr[:],data...)))
 			}
 			if err==nil{_ = conn.SetReadDeadline(time.Now().Add(5*time.Second));ack,ackErr:=bufio.NewReader(conn).ReadString('\n');if ackErr==nil&&ack=="BOOTSTRAP_REDEEMED\n"{_ = conn.Close();return nil};err=errors.New("guest did not confirm bootstrap redemption")}
 			_ = conn.Close()
 		}
-		time.Sleep(250*time.Millisecond)
+		select{case <-ctx.Done():return fmt.Errorf("guest bootstrap cancelled: %w",ctx.Err());case <-time.After(250*time.Millisecond):}
 	}
+	if err:=ctx.Err();err!=nil{return fmt.Errorf("guest bootstrap deadline exceeded: %w",err)}
 	return errors.New("guest vsock bootstrap endpoint did not become ready")
 }
 
@@ -902,7 +904,8 @@ func waitForSocket(path string,d time.Duration)error{return waitForSocketContext
 func waitForSocketContext(ctx context.Context,path string,d time.Duration)error{timer:=time.NewTimer(d);defer timer.Stop();ticker:=time.NewTicker(50*time.Millisecond);defer ticker.Stop();for{if err:=ctx.Err();err!=nil{return fmt.Errorf("Firecracker API socket wait cancelled: %w",err)};if st,e:=os.Stat(path);e==nil&&st.Mode()&os.ModeSocket!=0{return nil};select{case <-ctx.Done():return fmt.Errorf("Firecracker API socket wait cancelled: %w",ctx.Err());case <-timer.C:return errors.New("Firecracker API socket did not become ready");case <-ticker.C:}}}
 type unixAPI struct{client *http.Client}
 func newUnixAPI(path string)*unixAPI{tr:=&http.Transport{DialContext:func(ctx context.Context,_,_ string)(net.Conn,error){return (&net.Dialer{Timeout:2*time.Second}).DialContext(ctx,"unix",path)}};return &unixAPI{client:&http.Client{Transport:tr,Timeout:3*time.Second}}}
-func (u *unixAPI) Put(path string,v any)error{b,e:=json.Marshal(v);if e!=nil{return e};req,e:=http.NewRequest(http.MethodPut,"http://localhost"+path,bytes.NewReader(b));if e!=nil{return e};req.Header.Set("Content-Type","application/json");resp,e:=u.client.Do(req);if e!=nil{return e};defer resp.Body.Close();if resp.StatusCode<200||resp.StatusCode>=300{body,_:=io.ReadAll(io.LimitReader(resp.Body,2048));return fmt.Errorf("Firecracker API %s returned %d: %s",path,resp.StatusCode,strings.TrimSpace(string(body)))};return nil}
+func (u *unixAPI) Put(path string,v any)error{return u.PutContext(context.Background(),path,v)}
+func (u *unixAPI) PutContext(ctx context.Context,path string,v any)error{b,e:=json.Marshal(v);if e!=nil{return e};req,e:=http.NewRequestWithContext(ctx,http.MethodPut,"http://localhost"+path,bytes.NewReader(b));if e!=nil{return e};req.Header.Set("Content-Type","application/json");resp,e:=u.client.Do(req);if e!=nil{return e};defer resp.Body.Close();if resp.StatusCode<200||resp.StatusCode>=300{body,_:=io.ReadAll(io.LimitReader(resp.Body,2048));return fmt.Errorf("Firecracker API %s returned %d: %s",path,resp.StatusCode,strings.TrimSpace(string(body)))};return nil}
 func (u *unixAPI) Get(path string,v any)error{resp,e:=u.client.Get("http://localhost"+path);if e!=nil{return e};defer resp.Body.Close();if resp.StatusCode!=200{return fmt.Errorf("Firecracker API returned %d",resp.StatusCode)};return json.NewDecoder(io.LimitReader(resp.Body,4096)).Decode(v)}
 
 func runOutput(path string, args ...string) ([]byte, error) {
