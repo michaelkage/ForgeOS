@@ -46,6 +46,10 @@ func TestHostAgentSignsProvisionStateAndTermination(t *testing.T){
 	termReq,_:=http.NewRequest(http.MethodPost,server.URL+"/v1/workers/"+provision.Instance.InstanceID+"/terminate",bytes.NewReader(termBody));termReq.Header.Set("Authorization","Bearer 01234567890123456789012345678901")
 	termResp,err:=http.DefaultClient.Do(termReq);if err!=nil{t.Fatal(err)};defer termResp.Body.Close()
 	if termResp.StatusCode!=200{t.Fatalf("expected 200 termination, got %d",termResp.StatusCode)}
+	if len(s.instances)!=0||len(s.requests)!=0{t.Fatal("HTTP teardown retained the terminated instance or request idempotency record")}
+	persisted,err:=os.ReadFile(filepath.Join(s.cfg.StateDir,"instances.json"));if err!=nil{t.Fatal(err)}
+	var records []storedInstance;if err:=json.Unmarshal(persisted,&records);err!=nil{t.Fatal(err)}
+	if len(records)!=0{t.Fatalf("expected persisted host state to be empty after teardown, got %d records",len(records))}
 	if rt.provisions!=1{t.Fatalf("expected one provision, got %d",rt.provisions)}
 }
 
