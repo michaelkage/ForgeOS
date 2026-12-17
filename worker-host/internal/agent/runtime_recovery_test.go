@@ -49,3 +49,45 @@ func TestExpirySweepPreservesOrphanedStateWithoutMetadata(t *testing.T) {
 	if err:=runtime.SweepExpired();err==nil{t.Fatal("expected expiry sweep to fail closed on missing metadata")}
 	if _,err:=os.Stat(instanceDir);err!=nil{t.Fatalf("expiry sweep deleted orphaned VM state: %v",err)}
 }
+
+
+func TestWriteMetaAtomicallyPersistsAndRejectsSymlinkTemporaryFile(t *testing.T) {
+	stateDir := t.TempDir()
+	id := "fc-dddddddddddddddddddddddddddddddd"
+	instanceDir := filepath.Join(stateDir, id)
+	if err := os.Mkdir(instanceDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	runtime := &LinuxRuntime{cfg: LinuxConfig{StateDir: stateDir}}
+	sentinel := filepath.Join(t.TempDir(), "sentinel")
+	if err := os.WriteFile(sentinel, []byte("must remain unchanged"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tmp := filepath.Join(instanceDir, "runtime.json.tmp")
+	if err := os.Symlink(sentinel, tmp); err != nil {
+		t.Fatal(err)
+	}
+	meta := runtimeMeta{ID: id, Phase: "terminating"}
+	if err := runtime.writeMeta(meta); err == nil {
+		t.Fatal("expected metadata writer to reject a symlink temporary file")
+	}
+	if data, err := os.ReadFile(sentinel); err != nil || string(data) != "must remain unchanged" {
+		t.Fatalf("metadata writer modified the symlink target: %q, %v", data, err)
+	}
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.writeMeta(meta); err != nil {
+		t.Fatalf("persist runtime metadata: %v", err)
+	}
+	persisted, err := runtime.readMeta(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.ID != id || persisted.Phase != "terminating" {
+		t.Fatalf("unexpected persisted metadata: %+v", persisted)
+	}
+	if _, err := os.Stat(tmp); !os.IsNotExist(err) {
+		t.Fatalf("temporary metadata file remains after atomic replacement: %v", err)
+	}
+}
