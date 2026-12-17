@@ -363,7 +363,7 @@ func (r *LinuxRuntime) createEncryptedDisk(ctx context.Context,m runtimeMeta,dis
 	target:=filepath.Join(root,"var/lib/forgeos/rootfs.ext4")
 	src,err:=os.Open(baseImage);if err!=nil{return err};defer src.Close()
 	dst,err:=os.OpenFile(target,os.O_CREATE|os.O_EXCL|os.O_WRONLY,0600);if err!=nil{return err}
-	written,copyErr:=io.Copy(dst,src);closeErr:=dst.Close();if copyErr!=nil{return copyErr};if closeErr!=nil{return closeErr};if written>=int64(diskGiB)*1024*1024*1024{return errors.New("immutable root filesystem does not fit encrypted ephemeral disk")}
+	written,copyErr:=copyWithContext(ctx,dst,src);closeErr:=dst.Close();if copyErr!=nil{return copyErr};if closeErr!=nil{return closeErr};if written>=int64(diskGiB)*1024*1024*1024{return errors.New("immutable root filesystem does not fit encrypted ephemeral disk")}
 	if err:=os.Chown(target,m.UID,m.GID);err!=nil{return err}
 	baseInfo,err:=os.Stat(baseImage);if err!=nil{return err}
 	workspaceBytes:=int64(diskGiB)*1024*1024*1024-baseInfo.Size()-2*1024*1024*1024
@@ -412,7 +412,7 @@ func (r *LinuxRuntime) launchFirecracker(ctx context.Context,m runtimeMeta,req P
 	kernelTarget:=filepath.Join(m.RootDir,"boot/vmlinux")
 	src,err:=os.Open(kernel);if err!=nil{return err};defer src.Close()
 	dst,err:=os.OpenFile(kernelTarget,os.O_CREATE|os.O_EXCL|os.O_WRONLY,0500);if err!=nil{return err}
-	_,e:=io.Copy(dst,src);ce:=dst.Close();if e!=nil{return e};if ce!=nil{return ce}
+	_,e:=copyWithContext(ctx,dst,src);ce:=dst.Close();if e!=nil{return e};if ce!=nil{return ce}
 	if err:=os.Chown(kernelTarget,m.UID,m.GID);err!=nil{return err}
 	if err:=run(ctx,"/usr/bin/setfacl","-m","u:"+strconv.Itoa(m.UID)+":rw","/dev/kvm");err!=nil{return err}
 	apiSocket:=filepath.Join(m.RootDir,"run/firecracker.socket")
@@ -907,6 +907,26 @@ func newUnixAPI(path string)*unixAPI{tr:=&http.Transport{DialContext:func(ctx co
 func (u *unixAPI) Put(path string,v any)error{return u.PutContext(context.Background(),path,v)}
 func (u *unixAPI) PutContext(ctx context.Context,path string,v any)error{b,e:=json.Marshal(v);if e!=nil{return e};req,e:=http.NewRequestWithContext(ctx,http.MethodPut,"http://localhost"+path,bytes.NewReader(b));if e!=nil{return e};req.Header.Set("Content-Type","application/json");resp,e:=u.client.Do(req);if e!=nil{return e};defer resp.Body.Close();if resp.StatusCode<200||resp.StatusCode>=300{body,_:=io.ReadAll(io.LimitReader(resp.Body,2048));return fmt.Errorf("Firecracker API %s returned %d: %s",path,resp.StatusCode,strings.TrimSpace(string(body)))};return nil}
 func (u *unixAPI) Get(path string,v any)error{resp,e:=u.client.Get("http://localhost"+path);if e!=nil{return e};defer resp.Body.Close();if resp.StatusCode!=200{return fmt.Errorf("Firecracker API returned %d",resp.StatusCode)};return json.NewDecoder(io.LimitReader(resp.Body,4096)).Decode(v)}
+
+func copyWithContext(ctx context.Context,dst io.Writer,src io.Reader)(int64,error){
+	buf:=make([]byte,128*1024)
+	var written int64
+	for{
+		if err:=ctx.Err();err!=nil{return written,err}
+		nr,readErr:=src.Read(buf)
+		if nr>0{
+			nw,writeErr:=dst.Write(buf[:nr])
+			written+=int64(nw)
+			if writeErr!=nil{return written,writeErr}
+			if nw!=nr{return written,io.ErrShortWrite}
+		}
+		if readErr!=nil{
+			if errors.Is(readErr,io.EOF){return written,nil}
+			return written,readErr
+		}
+		if nr==0{return written,io.ErrNoProgress}
+	}
+}
 
 func runOutput(path string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
