@@ -178,9 +178,10 @@ func (s *Server) handleTerminate(w http.ResponseWriter,r *http.Request) {
 	var req struct{RequestID string `json:"requestId"`;Reason string `json:"reason"`}
 	dec:=json.NewDecoder(strings.NewReader(string(body)));dec.DisallowUnknownFields()
 	if dec.Decode(&req)!=nil || !uuidPattern.MatchString(req.RequestID) || strings.TrimSpace(req.Reason)=="" || len(req.Reason)>200 {writeError(w,400,"invalid_termination_request");return}
-	s.mu.Lock();_,ok:=s.instances[id];s.mu.Unlock();if !ok{writeError(w,404,"worker_not_found");return}
-	if err:=s.cfg.Runtime.Terminate(id);err!=nil{writeError(w,503,"worker_termination_failed");return}
-	state,err:=s.cfg.Runtime.Inspect(id);if err!=nil||state!="stopped"{writeError(w,503,"worker_teardown_unconfirmed");return}
+	if err:=s.TerminateLocal(id);err!=nil{
+		if strings.Contains(err.Error(),"unknown instance") { writeError(w,404,"worker_not_found"); return }
+		writeError(w,503,"worker_teardown_unconfirmed");return
+	}
 	payload:=TerminatePayload{Provider:providerID,InstanceID:id,Accepted:true,RequestID:req.RequestID}
 	sig,err:=signCanonical(s.cfg.SigningKey,payload);if err!=nil{writeError(w,500,"termination_signing_failed");return}
 	writeJSON(w,200,TerminateResponse{Provider:payload.Provider,InstanceID:id,Accepted:true,RequestID:req.RequestID,Signature:sig})
@@ -249,13 +250,16 @@ func (s *Server) ProvisionLocal(req ProvisionRequest)(Instance,error){
 
 func (s *Server) TerminateLocal(instanceID string)error{
 	if !instancePattern.MatchString(instanceID){return errors.New("invalid instance ID")}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _,ok:=s.instances[instanceID];!ok{return errors.New("unknown instance")}
 	if err:=s.cfg.Runtime.Terminate(instanceID);err!=nil{return err}
 	state,err:=s.cfg.Runtime.Inspect(instanceID);if err!=nil{return err}
 	if state!="stopped"{return fmt.Errorf("worker teardown not independently confirmed; runtime state is %s",state)}
-	s.mu.Lock();defer s.mu.Unlock()
 	delete(s.instances,instanceID)
 	for requestID,storedID:=range s.requests{if storedID==instanceID{delete(s.requests,requestID)}}
-	return s.saveState()
+	if err:=s.saveState();err!=nil{return fmt.Errorf("persist confirmed instance removal: %w",err)}
+	return nil
 }
 func (s *Server) ReconcileRecoveredInstances()error{
 	s.mu.Lock();defer s.mu.Unlock()
