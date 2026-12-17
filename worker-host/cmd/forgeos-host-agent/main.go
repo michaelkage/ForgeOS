@@ -65,10 +65,24 @@ func run()error{
 	go func(){errCh<-httpServer.ListenAndServeTLS("","")}()
 	select{
 	case <-ctx.Done():
-		shutdownCtx,cancel:=context.WithTimeout(context.Background(),15*time.Second);defer cancel()
-		_ = httpServer.Shutdown(shutdownCtx)
-		if schedulerDone!=nil{<-schedulerDone}
-		if err:=runtime.Recover();err!=nil{return fmt.Errorf("VM teardown during shutdown failed: %w",err)}
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		shutdownErr := httpServer.Shutdown(shutdownCtx)
+		cancel()
+		if shutdownErr != nil {
+			shutdownErr = fmt.Errorf("graceful host-agent HTTP shutdown failed: %w", shutdownErr)
+			if closeErr := httpServer.Close(); closeErr != nil {
+				shutdownErr = errors.Join(shutdownErr, fmt.Errorf("force-close host-agent HTTP server: %w", closeErr))
+			}
+		}
+		if schedulerDone != nil {
+			<-schedulerDone
+		}
+		if err := runtime.Recover(); err != nil {
+			return errors.Join(shutdownErr, fmt.Errorf("VM teardown during shutdown failed: %w", err))
+		}
+		if shutdownErr != nil {
+			return shutdownErr
+		}
 		return nil
 	case err:=<-errCh:
 		stop()
