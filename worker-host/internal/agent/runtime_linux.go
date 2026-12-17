@@ -501,7 +501,7 @@ func (r *LinuxRuntime) cleanup(m runtimeMeta) error {
 		}
 		if r.processMatchesInstance(m,m.FirecrackerPID){return errors.New("Firecracker VMM remains alive after teardown signal")}
 	}
-	if err:=killKvmPitThreadsForCgroup(targetPIDs);err!=nil{return err}
+	if err:=killKvmPitThreadsForCgroup(ctx, targetPIDs);err!=nil{return err}
 	if exists,e:=nftTableExistsContext(ctx,"inet",m.PolicyTable);e!=nil{return e}else if exists{if e=run(ctx,"/usr/sbin/nft","delete","table","inet",m.PolicyTable);e!=nil{return fmt.Errorf("remove VM egress filter: %w",e)}}
 	if exists,e:=nftTableExistsContext(ctx,"ip",m.NATTable);e!=nil{return e}else if exists{if e=run(ctx,"/usr/sbin/nft","delete","table","ip",m.NATTable);e!=nil{return fmt.Errorf("remove VM NAT rules: %w",e)}}
 	if exists,e:=nftTableExistsContext(ctx,"inet",m.PolicyTable);e!=nil{return e}else if exists{return errors.New("VM egress filter remains after teardown")}
@@ -516,7 +516,7 @@ func (r *LinuxRuntime) cleanup(m runtimeMeta) error {
 	if _,e:=os.Stat(m.CgroupPath);e==nil{return errors.New("VM cgroup remains after teardown")}
 	acl,aclErr:=runOutputContext(ctx,"/usr/bin/getfacl","-cp","/dev/kvm");if aclErr!=nil{return fmt.Errorf("inspect KVM device ACL: %w",aclErr)}
 	entry:="user:"+strconv.Itoa(m.UID)+":"
-	if strings.Contains(string(acl),entry){if e=run(ctx,"/usr/bin/setfacl","-x","u:"+strconv.Itoa(m.UID),"/dev/kvm");e!=nil{return fmt.Errorf("remove KVM device ACL: %w",e)};acl,aclErr=runOutput("/usr/bin/getfacl","-cp","/dev/kvm");if aclErr!=nil||strings.Contains(string(acl),entry){return errors.New("per-VM KVM device ACL remains after teardown")}}
+	if strings.Contains(string(acl),entry){if e=run(ctx,"/usr/bin/setfacl","-x","u:"+strconv.Itoa(m.UID),"/dev/kvm");e!=nil{return fmt.Errorf("remove KVM device ACL: %w",e)};acl,aclErr=runOutputContext(ctx,"/usr/bin/getfacl","-cp","/dev/kvm");if aclErr!=nil||strings.Contains(string(acl),entry){return errors.New("per-VM KVM device ACL remains after teardown")}}
 	if _,e:=os.Stat(filepath.Join("/run/netns",m.NetNS));e==nil{if e=run(ctx,"/usr/sbin/ip","netns","delete",m.NetNS);e!=nil{return fmt.Errorf("remove VM network namespace: %w",e)}}
 	if _,e:=os.Stat(filepath.Join("/run/netns",m.NetNS));e==nil{return errors.New("VM network namespace remains after teardown")}
 	if exists,e:=ipLinkExistsContext(ctx,m.HostVeth);e!=nil{return e}else if exists{return errors.New("VM host network interface remains after teardown")}
@@ -625,13 +625,54 @@ func (r *LinuxRuntime) verifyFirecrackerInCgroup(m runtimeMeta)error{
 	for _,raw:=range strings.Fields(string(b)){pid,e:=strconv.Atoi(raw);if e==nil&&pid==m.FirecrackerPID&&r.processMatchesInstance(m,pid){return nil}}
 	return errors.New("Firecracker VMM is not present in its enforced cgroup")
 }
-func killKvmPitThreadsForCgroup(targets map[int]bool)error{
-	entries,err:=os.ReadDir("/proc");if err!=nil{return err}
+func killKvmPitThreadsForCgroup(ctx context.Context, targets map[int]bool) error {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return err
+	}
 	var killed []int
-	for _,entry:=range entries{threadPID,e:=strconv.Atoi(entry.Name());if e!=nil{continue};comm,e:=os.ReadFile(filepath.Join("/proc",entry.Name(),"comm"));if e!=nil{continue};name:=strings.TrimSpace(string(comm));if !strings.HasPrefix(name,"kvm-pit/"){continue};target,e:=strconv.Atoi(strings.TrimPrefix(name,"kvm-pit/"));if e!=nil||!targets[target]{continue};if e=syscall.Kill(threadPID,syscall.SIGKILL);e==nil{killed=append(killed,threadPID)}else if !errors.Is(e,syscall.ESRCH){return fmt.Errorf("terminate KVM PIT thread %d: %w",threadPID,e)}}
-	deadline:=time.Now().Add(2*time.Second);for time.Now().Before(deadline){alive:=false;for _,pid:=range killed{if _,e:=os.Stat(filepath.Join("/proc",strconv.Itoa(pid)));e==nil{alive=true;break}};if !alive{return nil};time.Sleep(50*time.Millisecond)}
-	for _,pid:=range killed{if _,e:=os.Stat(filepath.Join("/proc",strconv.Itoa(pid)));e==nil{return fmt.Errorf("KVM PIT thread %d remains after termination",pid)}}
-	return nil
+	for _, entry := range entries {
+		threadPID, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		comm, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "comm"))
+		if err != nil {
+			continue
+		}
+		name := strings.TrimSpace(string(comm))
+		if !strings.HasPrefix(name, "kvm-pit/") {
+			continue
+		}
+		target, err := strconv.Atoi(strings.TrimPrefix(name, "kvm-pit/"))
+		if err != nil || !targets[target] {
+			continue
+		}
+		if err := syscall.Kill(threadPID, syscall.SIGKILL); err == nil {
+			killed = append(killed, threadPID)
+		} else if !errors.Is(err, syscall.ESRCH) {
+			return fmt.Errorf("terminate KVM PIT thread %d: %w", threadPID, err)
+		}
+	}
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		alive := false
+		for _, pid := range killed {
+			if _, err := os.Stat(filepath.Join("/proc", strconv.Itoa(pid))); err == nil {
+				alive = true
+				break
+			}
+		}
+		if !alive {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("KVM PIT thread teardown deadline exceeded: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }
 
 func nftTableExists(family, table string) (bool, error) {
@@ -705,7 +746,46 @@ func (r *LinuxRuntime) SweepExpired()error{
 	if len(errs)>0{return errors.Join(errs...)};return nil
 }
 func verifyImageDigest(path,digest string)error{f,e:=os.Open(path);if e!=nil{return e};defer f.Close();h:=sha256.New();if _,e=io.Copy(h,f);e!=nil{return e};if "sha256:"+hex.EncodeToString(h.Sum(nil))!=digest{return errors.New("worker image bytes do not match the requested immutable SHA-256 digest")};return nil}
-func (r *LinuxRuntime) writeMeta(m runtimeMeta)error{b,e:=json.Marshal(m);if e!=nil{return e};tmp:=filepath.Join(r.cfg.StateDir,m.ID,"runtime.json.tmp");if e=os.WriteFile(tmp,b,0600);e!=nil{return e};return os.Rename(tmp,filepath.Join(r.cfg.StateDir,m.ID,"runtime.json"))}
+func (r *LinuxRuntime) writeMeta(m runtimeMeta) error {
+	if !instancePattern.MatchString(m.ID) {
+		return errors.New("invalid instance ID for runtime metadata")
+	}
+	data, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	instanceDir := filepath.Join(r.cfg.StateDir, m.ID)
+	tmp := filepath.Join(instanceDir, "runtime.json.tmp")
+	target := filepath.Join(instanceDir, "runtime.json")
+	fd, err := syscall.Open(tmp, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_TRUNC|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if err != nil {
+		return fmt.Errorf("open runtime metadata temporary file: %w", err)
+	}
+	file := os.NewFile(uintptr(fd), tmp)
+	if _, err := file.Write(data); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("write runtime metadata: %w", err)
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("sync runtime metadata: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("close runtime metadata: %w", err)
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		return fmt.Errorf("atomically replace runtime metadata: %w", err)
+	}
+	dir, err := os.Open(instanceDir)
+	if err != nil {
+		return fmt.Errorf("open runtime state directory for sync: %w", err)
+	}
+	defer dir.Close()
+	if err := dir.Sync(); err != nil {
+		return fmt.Errorf("sync runtime state directory: %w", err)
+	}
+	return nil
+}
 func (r *LinuxRuntime) readMeta(id string)(runtimeMeta,error){if !instancePattern.MatchString(id){return runtimeMeta{},errors.New("invalid instance ID")};b,e:=os.ReadFile(filepath.Join(r.cfg.StateDir,id,"runtime.json"));if e!=nil{return runtimeMeta{},e};var m runtimeMeta;e=json.Unmarshal(b,&m);return m,e}
 
 func waitForSocket(path string,d time.Duration)error{until:=time.Now().Add(d);for time.Now().Before(until){if st,e:=os.Stat(path);e==nil&&st.Mode()&os.ModeSocket!=0{return nil};time.Sleep(50*time.Millisecond)};return errors.New("Firecracker API socket did not become ready")}
