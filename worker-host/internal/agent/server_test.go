@@ -88,3 +88,14 @@ func TestReconcileRecoveredInstancesRemovesStaleRecords(t *testing.T){
 	if err:=restarted.ReconcileRecoveredInstances();err!=nil{t.Fatal(err)}
 	if len(restarted.instances)!=0||len(restarted.requests)!=0{t.Fatal("recovery reconciliation retained a stopped instance")}
 }
+
+func TestTerminateLocalCleansPartiallyProvisionedUnregisteredVM(t *testing.T) {
+	_,priv,err:=ed25519.GenerateKey(rand.Reader);if err!=nil{t.Fatal(err)}
+	rt:=&fakeRuntime{states:map[string]string{},profiles:map[string]IsolationProfile{}}
+	server,err:=NewServer(Config{BearerToken:"01234567890123456789012345678901",SigningKey:priv,StateDir:filepath.Join(t.TempDir(),"state"),Runtime:rt});if err!=nil{t.Fatal(err)}
+	id:="fc-cccccccccccccccccccccccccccccccc"
+	rt.states[id]="running" // Simulate a VM created before registry persistence failed.
+	if err:=server.TerminateLocal(id);err!=nil{t.Fatalf("terminate partially provisioned VM: %v",err)}
+	if state,_:=rt.Inspect(id);state!="stopped"{t.Fatalf("expected stopped runtime, got %q",state)}
+	if len(server.instances)!=0||len(server.requests)!=0{t.Fatal("unregistered teardown changed unrelated server records")}
+}
