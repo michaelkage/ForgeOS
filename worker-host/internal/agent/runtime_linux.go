@@ -417,7 +417,7 @@ func (r *LinuxRuntime) launchFirecracker(ctx context.Context,m runtimeMeta,req P
 	if err:=run(ctx,"/usr/bin/setfacl","-m","u:"+strconv.Itoa(m.UID)+":rw","/dev/kvm");err!=nil{return err}
 	apiSocket:=filepath.Join(m.RootDir,"run/firecracker.socket")
 	args:=[]string{"--id",m.ID,"--exec-file",r.cfg.FirecrackerPath,"--uid",strconv.Itoa(m.UID),"--gid",strconv.Itoa(m.GID),"--chroot-base-dir",r.cfg.ChrootBase,"--cgroup-version","2","--parent-cgroup",filepath.Join(r.cfg.CgroupParent,m.ID),"--netns","/run/netns/"+m.NetNS,"--resource-limit","no-file=4096","--resource-limit","fsize="+strconv.FormatInt(int64(req.Resources.DiskGiB)*1024*1024*1024,10),"--new-pid-ns","--","--api-sock","/run/firecracker.socket"}
-	cmd:=exec.CommandContext(ctx,r.cfg.JailerPath,args...)
+	cmd:=exec.Command(r.cfg.JailerPath,args...)
 	cmd.Env=[]string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin","LANG=C","LC_ALL=C"}
 	cmd.Stdout=io.Discard;cmd.Stderr=io.Discard
 	if err:=cmd.Start();err!=nil{return fmt.Errorf("start Firecracker jailer: %w",err)}
