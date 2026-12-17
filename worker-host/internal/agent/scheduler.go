@@ -120,7 +120,7 @@ func (s *Scheduler) runJob(ctx context.Context,job claimedJob){
 	requestID,err:=randomUUID();if err!=nil{fail("host_request_id_failed","The host could not create a provisioning request ID.");return}
 	req:=ProvisionRequest{RequestID:requestID,WorkerID:s.cfg.WorkerID,JobID:job.ID,Attempt:job.Attempts,Architecture:architecture,ROMBase:romBase,ImageDigest:s.cfg.ImageDigests[architecture],Resources:s.cfg.Resources,EgressPolicyID:s.cfg.EgressPolicyID,BootstrapCredential:credential.Credential}
 	instance,err:=s.server.ProvisionLocal(req)
-	if err!=nil{if instance.InstanceID!=""{s.terminateUntilStopped(instance.InstanceID)};fail("host_provisioning_failed","The isolated Firecracker worker could not be provisioned.");return}
+	if err!=nil{if instance.InstanceID!=""{_ = s.terminateUntilStopped(ctx, instance.InstanceID)};fail("host_provisioning_failed","The isolated Firecracker worker could not be provisioned.");return}
 	s.monitorJob(ctx,job,instance)
 }
 
@@ -134,35 +134,53 @@ func (s *Scheduler) issueCredential(ctx context.Context,job claimedJob)(issuedCr
 func (s *Scheduler) monitorJob(ctx context.Context,job claimedJob,instance Instance){
 	ticker:=time.NewTicker(5*time.Second);defer ticker.Stop()
 	for{
-		if ctx.Err()!=nil{s.terminateUntilStopped(instance.InstanceID);return}
-		if !job.LeaseExpiresAt.IsZero()&&time.Now().After(job.LeaseExpiresAt){s.terminateUntilStopped(instance.InstanceID);return}
+		if ctx.Err()!=nil{_ = s.terminateUntilStopped(ctx, instance.InstanceID);return}
+		if !job.LeaseExpiresAt.IsZero()&&time.Now().After(job.LeaseExpiresAt){_ = s.terminateUntilStopped(ctx, instance.InstanceID);return}
 		status,err:=s.jobStatus(ctx,job.ID)
 		if err!=nil{log.Printf("ForgeOS scheduler status check failed for job %s: %v",job.ID,err)}else{
 			if status.Job.Status!="leased"||status.Job.WorkerID!=s.cfg.WorkerID||status.Job.Attempts!=job.Attempts{
-				s.terminateUntilStopped(instance.InstanceID);return
+				_ = s.terminateUntilStopped(ctx, instance.InstanceID);return
 			}
 			if status.Job.LeaseExpiresAt==nil||time.Now().After(*status.Job.LeaseExpiresAt){
-				s.terminateUntilStopped(instance.InstanceID);return
+				_ = s.terminateUntilStopped(ctx, instance.InstanceID);return
 			}
 			job.LeaseExpiresAt=*status.Job.LeaseExpiresAt
 		}
 		state,stateErr:=s.server.cfg.Runtime.Inspect(instance.InstanceID)
 		if stateErr==nil&&state=="stopped"{
 			_ = s.reportFailure(context.Background(),job,"worker_vm_stopped","The isolated worker VM stopped before the platform recorded a terminal job result.")
-			s.terminateUntilStopped(instance.InstanceID);return
+			_ = s.terminateUntilStopped(ctx, instance.InstanceID);return
 		}
 		if stateErr==nil&&state=="unknown"{
 			_ = s.reportFailure(context.Background(),job,"worker_vm_state_unknown","The host could not verify the isolated worker VM state.")
-			s.terminateUntilStopped(instance.InstanceID);return
+			_ = s.terminateUntilStopped(ctx, instance.InstanceID);return
 		}
-		select{case<-ctx.Done():s.terminateUntilStopped(instance.InstanceID);return;case<-ticker.C:}
+		select{case<-ctx.Done():_ = s.terminateUntilStopped(ctx, instance.InstanceID);return;case<-ticker.C:}
 	}
 }
 
-func (s *Scheduler) terminateUntilStopped(id string){
-	for{
-		if err:=s.server.TerminateLocal(id);err==nil{return}else{log.Printf("ForgeOS VM teardown pending for %s: %v",id,err)}
-		time.Sleep(2*time.Second)
+func (s *Scheduler) terminateUntilStopped(ctx context.Context, id string) error {
+	// Keep the worker slot occupied and retry indefinitely during normal operation.
+	// Once shutdown begins, make one final teardown attempt and let startup recovery
+	// resume from durable runtime metadata if that attempt cannot confirm removal.
+	for {
+		err := s.server.TerminateLocal(id)
+		if err == nil {
+			return nil
+		}
+		log.Printf("ForgeOS VM teardown pending for %s: %v", id, err)
+		if ctx.Err() != nil {
+			return fmt.Errorf("VM %s teardown remains pending during daemon shutdown: %w", id, err)
+		}
+		timer := time.NewTimer(2 * time.Second)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				<-timer.C
+			}
+			// Cancellation during backoff still receives one final teardown attempt.
+		case <-timer.C:
+		}
 	}
 }
 
