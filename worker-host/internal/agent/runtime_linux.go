@@ -281,9 +281,31 @@ func regularRootOwned(path string)error{
 
 func (r *LinuxRuntime) makeMeta(req ProvisionRequest,id string)(runtimeMeta,error){
 	sum:=sha256.Sum256([]byte(id))
-	usedUID:=map[int]bool{};usedNet:=map[string]bool{}
-	entries,_:=os.ReadDir(r.cfg.StateDir)
-	for _,entry:=range entries{if !entry.IsDir(){continue};b,e:=os.ReadFile(filepath.Join(r.cfg.StateDir,entry.Name(),"runtime.json"));if e!=nil{continue};var old runtimeMeta;if json.Unmarshal(b,&old)==nil{usedUID[old.UID]=true;usedNet[old.NetworkCIDR]=true}}
+	usedUID := map[int]bool{}
+	usedNet := map[string]bool{}
+	entries, err := os.ReadDir(r.cfg.StateDir)
+	if err != nil {
+		return runtimeMeta{}, fmt.Errorf("enumerate existing VM allocations: %w", err)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !instancePattern.MatchString(entry.Name()) {
+			continue
+		}
+		metaPath := filepath.Join(r.cfg.StateDir, entry.Name(), "runtime.json")
+		data, err := os.ReadFile(metaPath)
+		if err != nil {
+			return runtimeMeta{}, fmt.Errorf("cannot safely allocate resources while VM %s metadata is unavailable: %w", entry.Name(), err)
+		}
+		var old runtimeMeta
+		if err := json.Unmarshal(data, &old); err != nil {
+			return runtimeMeta{}, fmt.Errorf("cannot safely allocate resources while VM %s metadata is corrupt: %w", entry.Name(), err)
+		}
+		if old.ID != entry.Name() || old.UID < r.cfg.VMMUIDBase || old.UID >= r.cfg.VMMUIDBase+2000 || old.GID < r.cfg.VMMGIDBase || old.GID >= r.cfg.VMMGIDBase+2000 {
+			return runtimeMeta{}, fmt.Errorf("VM %s metadata contains an invalid resource allocation", entry.Name())
+		}
+		usedUID[old.UID] = true
+		usedNet[old.NetworkCIDR] = true
+	}
 	slot:=int(sum[0])<<8|int(sum[1]);slot%=2000;uid,gid:=0,0
 	for n:=0;n<2000;n++{candidate:=(slot+n)%2000;u:=r.cfg.VMMUIDBase+candidate;if usedUID[u]{continue};g:=r.cfg.VMMGIDBase+candidate;if _,e:=user.LookupId(strconv.Itoa(u));e==nil{continue};if _,e:=user.LookupGroupId(strconv.Itoa(g));e==nil{continue};uid=u;gid=g;break}
 	if uid==0||gid==0{return runtimeMeta{},errors.New("no free per-VM VMM identity remains")}
