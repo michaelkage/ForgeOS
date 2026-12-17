@@ -84,6 +84,10 @@ func (s *Scheduler) Run(ctx context.Context)error{
 	var wg sync.WaitGroup
 	ticker:=time.NewTicker(time.Duration(s.cfg.PollIntervalSeconds)*time.Second);defer ticker.Stop()
 	for{
+		if ctx.Err() != nil {
+			wg.Wait()
+			return nil
+		}
 		if len(active)<cap(active){
 			job,err:=s.claim(ctx)
 			if err!=nil&&ctx.Err()==nil{log.Printf("ForgeOS scheduler claim failed: %v",err)}
@@ -170,13 +174,18 @@ func (s *Scheduler) terminateUntilStopped(ctx context.Context, id string) error 
 		}
 		log.Printf("ForgeOS VM teardown pending for %s: %v", id, err)
 		if ctx.Err() != nil {
-			return fmt.Errorf("VM %s teardown remains pending during daemon shutdown: %w", id, err)
+			shutdownErr := fmt.Errorf("VM %s teardown remains pending during daemon shutdown: %w", id, err)
+			log.Printf("CRITICAL: %v; durable runtime metadata will be retried during startup recovery", shutdownErr)
+			return shutdownErr
 		}
 		timer := time.NewTimer(2 * time.Second)
 		select {
 		case <-ctx.Done():
 			if !timer.Stop() {
-				<-timer.C
+				select {
+				case <-timer.C:
+				default:
+				}
 			}
 			// Cancellation during backoff still receives one final teardown attempt.
 		case <-timer.C:
