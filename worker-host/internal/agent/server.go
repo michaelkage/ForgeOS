@@ -252,7 +252,9 @@ func (s *Server) TerminateLocal(instanceID string)error{
 	if !instancePattern.MatchString(instanceID){return errors.New("invalid instance ID")}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _,ok:=s.instances[instanceID];!ok{return errors.New("unknown instance")}
+	// ProvisionLocal can fail after allocating host resources but before the
+	// instance is committed to the server's durable registry. Teardown must
+	// therefore also accept a validated, not-yet-registered instance ID.
 	if err:=s.cfg.Runtime.Terminate(instanceID);err!=nil{return err}
 	state,err:=s.cfg.Runtime.Inspect(instanceID);if err!=nil{return err}
 	if state!="stopped"{return fmt.Errorf("worker teardown not independently confirmed; runtime state is %s",state)}
