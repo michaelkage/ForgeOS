@@ -288,8 +288,11 @@ func (r *LinuxRuntime) makeMeta(req ProvisionRequest,id string)(runtimeMeta,erro
 		return runtimeMeta{}, fmt.Errorf("enumerate existing VM allocations: %w", err)
 	}
 	for _, entry := range entries {
-		if !entry.IsDir() || !instancePattern.MatchString(entry.Name()) {
+		if !instancePattern.MatchString(entry.Name()) {
 			continue
+		}
+		if !entry.IsDir() {
+			return runtimeMeta{}, fmt.Errorf("VM allocation path %s is not a real directory", entry.Name())
 		}
 		metaPath := filepath.Join(r.cfg.StateDir, entry.Name(), "runtime.json")
 		data, err := os.ReadFile(metaPath)
@@ -300,8 +303,15 @@ func (r *LinuxRuntime) makeMeta(req ProvisionRequest,id string)(runtimeMeta,erro
 		if err := json.Unmarshal(data, &old); err != nil {
 			return runtimeMeta{}, fmt.Errorf("cannot safely allocate resources while VM %s metadata is corrupt: %w", entry.Name(), err)
 		}
-		if old.ID != entry.Name() || old.UID < r.cfg.VMMUIDBase || old.UID >= r.cfg.VMMUIDBase+2000 || old.GID < r.cfg.VMMGIDBase || old.GID >= r.cfg.VMMGIDBase+2000 {
+		network, networkErr := netip.ParsePrefix(old.NetworkCIDR)
+		if old.ID != entry.Name() ||
+			old.UID < r.cfg.VMMUIDBase || old.UID >= r.cfg.VMMUIDBase+2000 ||
+			old.GID != r.cfg.VMMGIDBase+(old.UID-r.cfg.VMMUIDBase) ||
+			networkErr != nil || !network.Addr().Is4() || network.Bits() != 30 || network != network.Masked() {
 			return runtimeMeta{}, fmt.Errorf("VM %s metadata contains an invalid resource allocation", entry.Name())
+		}
+		if usedUID[old.UID] || usedNet[old.NetworkCIDR] {
+			return runtimeMeta{}, fmt.Errorf("VM %s metadata conflicts with another persisted resource allocation", entry.Name())
 		}
 		usedUID[old.UID] = true
 		usedNet[old.NetworkCIDR] = true
