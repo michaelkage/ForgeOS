@@ -163,7 +163,13 @@ func (r *LinuxRuntime) Evidence(id string)(IsolationProfile,error){
 
 func (r *LinuxRuntime) Inspect(id string)(string,error){
 	r.mu.Lock();defer r.mu.Unlock()
-	meta,err:=r.readMeta(id);if err!=nil { if os.IsNotExist(err){return "stopped",nil};return "unknown",err }
+	meta,err:=r.readMeta(id);if err!=nil {
+		if os.IsNotExist(err){
+			if _,statErr:=os.Lstat(filepath.Join(r.cfg.StateDir,id));os.IsNotExist(statErr){return "stopped",nil}
+			return "unknown",errors.New("instance state exists without recovery metadata")
+		}
+		return "unknown",err
+	}
 	if meta.Phase!="running"||r.terminating[id]{return "unknown",nil}
 	if time.Now().After(meta.Deadline){meta.Phase="terminating";r.terminating[id]=true;_ = r.writeMeta(meta);if err:=r.cleanup(meta);err!=nil{return "unknown",err};return "stopped",nil}
 	procs,err:=os.ReadFile(filepath.Join(meta.CgroupPath,"cgroup.procs"));if err!=nil{return "unknown",err}
@@ -175,8 +181,16 @@ func (r *LinuxRuntime) Inspect(id string)(string,error){
 
 func (r *LinuxRuntime) Terminate(id string)error{
 	r.mu.Lock();defer r.mu.Unlock()
-	meta,err:=r.readMeta(id);if err!=nil {if os.IsNotExist(err){return nil};return err}
-	meta.Phase="terminating";r.terminating[id]=true;if err:=r.writeMeta(meta);err!=nil{return errors.Join(err,r.cleanup(meta))}
+	if !instancePattern.MatchString(id){return errors.New("invalid instance ID")}
+	meta,err:=r.readMeta(id)
+	if os.IsNotExist(err){
+		statePath:=filepath.Join(r.cfg.StateDir,id)
+		if _,statErr:=os.Lstat(statePath);os.IsNotExist(statErr){return nil}
+		return errors.New("instance state exists without recovery metadata; refusing unverified teardown")
+	}
+	if err!=nil{return err}
+	meta.Phase="terminating";r.terminating[id]=true
+	if err:=r.writeMeta(meta);err!=nil{return errors.Join(err,r.cleanup(meta))}
 	if err:=r.cleanup(meta);err!=nil{return err}
 	return nil
 }
@@ -567,7 +581,25 @@ func nftTableExists(family,table string)(bool,error){ctx,cancel:=context.WithTim
 func ipLinkExists(name string)(bool,error){ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second);defer cancel();cmd:=exec.CommandContext(ctx,"/usr/sbin/ip","link","show","dev",name);cmd.Env=[]string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin","LANG=C","LC_ALL=C"};out,err:=cmd.CombinedOutput();if err==nil{return true,nil};if _,ok:=err.(*exec.ExitError);ok&&strings.Contains(string(out),"does not exist"){return false,nil};return false,fmt.Errorf("inspect interface %s: %w: %s",name,err,strings.TrimSpace(string(out)))}
 
 func isMountPoint(path string)(bool,error){b,e:=os.ReadFile("/proc/self/mountinfo");if e!=nil{return false,e};clean:=filepath.Clean(path);for _,line:=range strings.Split(string(b),"\n"){f:=strings.Fields(line);if len(f)>4&&f[4]==clean{return true,nil}};return false,nil}
-func (r *LinuxRuntime) Recover()error{r.mu.Lock();defer r.mu.Unlock();entries,e:=os.ReadDir(r.cfg.StateDir);if os.IsNotExist(e){return nil};if e!=nil{return e};var errs []error;for _,entry:=range entries{if !entry.IsDir()||!instancePattern.MatchString(entry.Name()){continue};m,e:=r.readMeta(entry.Name());if os.IsNotExist(e){_ = os.RemoveAll(filepath.Join(r.cfg.StateDir,entry.Name()));continue};if e!=nil{errs=append(errs,e);continue};if e=r.cleanup(m);e!=nil{errs=append(errs,e)}};if len(errs)>0{return errors.Join(errs...)};return nil}
+func (r *LinuxRuntime) Recover()error{
+	r.mu.Lock();defer r.mu.Unlock()
+	entries,err:=os.ReadDir(r.cfg.StateDir);if os.IsNotExist(err){return nil};if err!=nil{return err}
+	var errs []error
+	for _,entry:=range entries{
+		if !entry.IsDir()||!instancePattern.MatchString(entry.Name()){continue}
+		m,readErr:=r.readMeta(entry.Name())
+		if os.IsNotExist(readErr){
+			errs=append(errs,fmt.Errorf("instance %s has state but no recovery metadata; refusing to discard potentially live VM resources",entry.Name()))
+			continue
+		}
+		if readErr!=nil{errs=append(errs,fmt.Errorf("read recovery metadata for %s: %w",entry.Name(),readErr));continue}
+		m.Phase="terminating";r.terminating[m.ID]=true
+		if writeErr:=r.writeMeta(m);writeErr!=nil{errs=append(errs,fmt.Errorf("persist recovery intent for %s: %w",m.ID,writeErr));continue}
+		if cleanupErr:=r.cleanup(m);cleanupErr!=nil{errs=append(errs,fmt.Errorf("recover VM %s: %w",m.ID,cleanupErr))}
+	}
+	if len(errs)>0{return errors.Join(errs...)}
+	return nil
+}
 func (r *LinuxRuntime) SweepExpired()error{
 	r.mu.Lock();defer r.mu.Unlock()
 	entries,e:=os.ReadDir(r.cfg.StateDir);if os.IsNotExist(e){return nil};if e!=nil{return e}
