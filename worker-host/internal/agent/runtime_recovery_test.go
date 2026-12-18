@@ -176,12 +176,12 @@ func TestMakeMetaRejectsExistingInstanceIdentity(t *testing.T) {
 }
 
 func TestHostIPv4ForwardingMustBePreconfigured(t *testing.T) {
-	for _, value := range []string{"0", "0\\n", "", "invalid"} {
+	for _, value := range []string{"0", "0\n", "", "invalid"} {
 		if err := validateHostIPv4Forwarding(value); err == nil {
 			t.Fatalf("expected host forwarding value %q to be rejected", value)
 		}
 	}
-	if err := validateHostIPv4Forwarding("1\\n"); err != nil {
+	if err := validateHostIPv4Forwarding("1\n"); err != nil {
 		t.Fatalf("expected pre-enabled host forwarding to pass: %v", err)
 	}
 }
