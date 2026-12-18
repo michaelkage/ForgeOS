@@ -697,8 +697,12 @@ func verifyNetworkPools()error{
 	return nil
 }
 
+func validateHostIPv4Forwarding(value string)error{
+	if strings.TrimSpace(value)!="1"{return errors.New("host IPv4 forwarding must be enabled by the host administrator before ForgeOS can provision VMs")}
+	return nil
+}
 func verifyHostHardening()error{
-	forwarding,err:=os.ReadFile("/proc/sys/net/ipv4/ip_forward");if err!=nil{return fmt.Errorf("inspect host IPv4 forwarding: %w",err)};if strings.TrimSpace(string(forwarding))!="1"{return errors.New("host IPv4 forwarding must be enabled by the host administrator before ForgeOS can provision VMs")}
+	forwarding,err:=os.ReadFile("/proc/sys/net/ipv4/ip_forward");if err!=nil{return fmt.Errorf("inspect host IPv4 forwarding: %w",err)};if err:=validateHostIPv4Forwarding(string(forwarding));err!=nil{return err}
 	swaps,err:=os.ReadFile("/proc/swaps");if err!=nil{return err};if len(strings.Fields(string(swaps)))>5{return errors.New("host swap must be disabled before running untrusted microVMs")}
 	if b,err:=os.ReadFile("/sys/kernel/mm/ksm/run");err==nil&&strings.TrimSpace(string(b))!="0"{return errors.New("kernel same-page merging must be disabled")}
 	if b,err:=os.ReadFile("/sys/devices/system/cpu/smt/active");err==nil&&strings.TrimSpace(string(b))=="1"{return errors.New("simultaneous multithreading must be disabled for tenant isolation")}
