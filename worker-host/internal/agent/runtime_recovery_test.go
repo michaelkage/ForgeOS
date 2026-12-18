@@ -153,3 +153,24 @@ func TestCopyWithContextCopiesAndHonorsCancellation(t *testing.T) {
 		t.Fatal("expected cancelled copy to fail")
 	}
 }
+
+func TestMakeMetaRejectsExistingInstanceIdentity(t *testing.T) {
+	stateDir := t.TempDir()
+	id := "fc-ffffffffffffffffffffffffffffffff"
+	instanceDir := filepath.Join(stateDir, id)
+	if err := os.Mkdir(instanceDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	runtime := &LinuxRuntime{cfg: LinuxConfig{
+		StateDir: stateDir,
+		ChrootBase: t.TempDir(),
+		VMMUIDBase: 30000,
+		VMMGIDBase: 30000,
+	}}
+	if _, err := runtime.makeMeta(ProvisionRequest{}, id); err == nil {
+		t.Fatal("expected allocation to reject an already existing instance identity")
+	}
+	if _, err := os.Stat(instanceDir); err != nil {
+		t.Fatalf("duplicate allocation modified existing instance state: %v", err)
+	}
+}
