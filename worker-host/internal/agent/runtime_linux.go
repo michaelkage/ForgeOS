@@ -293,6 +293,9 @@ func (r *LinuxRuntime) makeMeta(req ProvisionRequest,id string)(runtimeMeta,erro
 		if !instancePattern.MatchString(entry.Name()) {
 			continue
 		}
+		if entry.Name() == id {
+			return runtimeMeta{}, fmt.Errorf("VM instance %s already has persisted state; refusing to reuse its identity or resources", id)
+		}
 		if !entry.IsDir() {
 			return runtimeMeta{}, fmt.Errorf("VM allocation path %s is not a real directory", entry.Name())
 		}
