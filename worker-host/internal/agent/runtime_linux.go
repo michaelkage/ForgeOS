@@ -394,7 +394,7 @@ func (r *LinuxRuntime) setupNetwork(ctx context.Context,m runtimeMeta,cidrs []st
 	if err:=run(ctx,"/usr/sbin/ip","netns","exec",m.NetNS,"ip","tuntap","add","dev",m.Tap,"mode","tap","user",strconv.Itoa(m.UID));err!=nil{return err}
 	if err:=ns("addr","add",m.GatewayIP+"/30","dev",m.Tap);err!=nil{return err}
 	if err:=ns("link","set",m.Tap,"up");err!=nil{return err}
-	if err:=os.WriteFile("/proc/sys/net/ipv4/ip_forward",[]byte("1"),0644);err!=nil{return err}
+	// Host-wide IPv4 forwarding is configured by the host administrator. Preflight\n\t// requires it; an individual VM must never mutate this global sysctl.
 	allow:=make([]string,0,len(cidrs));for _,raw:=range cidrs{if e:=validateEgressCIDR(raw);e!=nil{return e};allow=append(allow,raw)}
 	var host strings.Builder
 	host.WriteString("table inet "+m.PolicyTable+" { chain input { type filter hook input priority -300; policy accept; iifname \""+m.HostVeth+"\" drop; } chain forward { type filter hook forward priority -300; policy accept; ")
@@ -698,6 +698,7 @@ func verifyNetworkPools()error{
 }
 
 func verifyHostHardening()error{
+	forwarding,err:=os.ReadFile("/proc/sys/net/ipv4/ip_forward");if err!=nil{return fmt.Errorf("inspect host IPv4 forwarding: %w",err)};if strings.TrimSpace(string(forwarding))!="1"{return errors.New("host IPv4 forwarding must be enabled by the host administrator before ForgeOS can provision VMs")}
 	swaps,err:=os.ReadFile("/proc/swaps");if err!=nil{return err};if len(strings.Fields(string(swaps)))>5{return errors.New("host swap must be disabled before running untrusted microVMs")}
 	if b,err:=os.ReadFile("/sys/kernel/mm/ksm/run");err==nil&&strings.TrimSpace(string(b))!="0"{return errors.New("kernel same-page merging must be disabled")}
 	if b,err:=os.ReadFile("/sys/devices/system/cpu/smt/active");err==nil&&strings.TrimSpace(string(b))=="1"{return errors.New("simultaneous multithreading must be disabled for tenant isolation")}
