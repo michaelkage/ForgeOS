@@ -46,6 +46,10 @@ func TestHostAgentSignsProvisionStateAndTermination(t *testing.T){
 	termReq,_:=http.NewRequest(http.MethodPost,server.URL+"/v1/workers/"+provision.Instance.InstanceID+"/terminate",bytes.NewReader(termBody));termReq.Header.Set("Authorization","Bearer 01234567890123456789012345678901")
 	termResp,err:=http.DefaultClient.Do(termReq);if err!=nil{t.Fatal(err)};defer termResp.Body.Close()
 	if termResp.StatusCode!=200{t.Fatalf("expected 200 termination, got %d",termResp.StatusCode)}
+	if len(s.instances)!=0||len(s.requests)!=0{t.Fatal("HTTP teardown retained the terminated instance or request idempotency record")}
+	persisted,err:=os.ReadFile(filepath.Join(s.cfg.StateDir,"instances.json"));if err!=nil{t.Fatal(err)}
+	var records []storedInstance;if err:=json.Unmarshal(persisted,&records);err!=nil{t.Fatal(err)}
+	if len(records)!=0{t.Fatalf("expected persisted host state to be empty after teardown, got %d records",len(records))}
 	if rt.provisions!=1{t.Fatalf("expected one provision, got %d",rt.provisions)}
 }
 
@@ -83,4 +87,15 @@ func TestReconcileRecoveredInstancesRemovesStaleRecords(t *testing.T){
 	if len(restarted.instances)!=1{t.Fatal("expected persisted instance to be loaded before recovery reconciliation")}
 	if err:=restarted.ReconcileRecoveredInstances();err!=nil{t.Fatal(err)}
 	if len(restarted.instances)!=0||len(restarted.requests)!=0{t.Fatal("recovery reconciliation retained a stopped instance")}
+}
+
+func TestTerminateLocalCleansPartiallyProvisionedUnregisteredVM(t *testing.T) {
+	_,priv,err:=ed25519.GenerateKey(rand.Reader);if err!=nil{t.Fatal(err)}
+	rt:=&fakeRuntime{states:map[string]string{},profiles:map[string]IsolationProfile{}}
+	server,err:=NewServer(Config{BearerToken:"01234567890123456789012345678901",SigningKey:priv,StateDir:filepath.Join(t.TempDir(),"state"),Runtime:rt});if err!=nil{t.Fatal(err)}
+	id:="fc-cccccccccccccccccccccccccccccccc"
+	rt.states[id]="running" // Simulate a VM created before registry persistence failed.
+	if err:=server.TerminateLocal(id);err!=nil{t.Fatalf("terminate partially provisioned VM: %v",err)}
+	if state,_:=rt.Inspect(id);state!="stopped"{t.Fatalf("expected stopped runtime, got %q",state)}
+	if len(server.instances)!=0||len(server.requests)!=0{t.Fatal("unregistered teardown changed unrelated server records")}
 }

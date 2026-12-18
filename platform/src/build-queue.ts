@@ -5,6 +5,7 @@ import { pool, query } from "./db.js";
 import { config } from "./config.js";
 import { requireCsrf, requireUser } from "./security.js";
 import { validateRepositoryManifest } from "./manifest.js";
+import { readManifestFiles, resolveManifestProjects } from "./manifest-resolver.js";
 import { createArtifactDownloadUrl, createArtifactUploadUrl, verifyUploadedArtifact } from "./artifact-storage.js";
 import { signUploadedArtifact } from "./signing-service.js";
 
@@ -29,7 +30,25 @@ export const buildArtifactSchema = z.object({
     sizeBytes: z.number().int().positive().max(20 * 1024 * 1024 * 1024),
     contentType: z.literal("application/zip")
 }).strict();
-const completionSchema = leaseSchema.extend({ artifact: buildArtifactSchema }).strict();
+export const sourceLockfileSchema = z.object({
+  schemaVersion: z.literal(1),
+  projects: z.array(z.object({
+    path: z.string().min(1).max(512).refine(value => !value.startsWith("/") && !/[\x00-\x1f\x7f\\]/.test(value) && value.split("/").every(part => part.length > 0 && part !== "." && part !== "..")),
+    name: z.string().min(1).max(512).refine(value => !/[\x00-\x1f\x7f]/.test(value)),
+    revision: z.string().regex(/^[a-f0-9]{40}$/)
+  }).strict()).min(1).max(2000)
+}).strict().superRefine((lockfile, ctx) => {
+  const paths = lockfile.projects.map(project => project.path);
+  if (new Set(paths).size !== paths.length) ctx.addIssue({ code: "custom", message: "Source lockfile paths must be unique", path: ["projects"] });
+  for (let i = 1; i < paths.length; i++) {
+    if (paths[i - 1]! >= paths[i]!) ctx.addIssue({ code: "custom", message: "Source lockfile projects must be sorted by path", path: ["projects", i, "path"] });
+  }
+});
+const completionSchema = leaseSchema.extend({
+  artifact: buildArtifactSchema,
+  sourceLockfile: sourceLockfileSchema,
+  sourceLockfileSha256: z.string().regex(/^[a-f0-9]{64}$/)
+}).strict();
 const uploadIntentSchema = leaseSchema.extend({
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
   sizeBytes: z.number().int().positive().max(20 * 1024 * 1024 * 1024)
@@ -131,6 +150,41 @@ export async function registerBuildRoutes(app: FastifyInstance): Promise<void> {
         await client.query("ROLLBACK");
         return reply.code(409).send({ error: "manifest_changed_revalidate_configuration" });
       }
+      await client.query("COMMIT");
+      let manifestProjects: Awaited<ReturnType<typeof resolveManifestProjects>>;
+      let manifestFiles: Awaited<ReturnType<typeof readManifestFiles>>;
+      try {
+        manifestFiles = await readManifestFiles(config.MANIFEST_ROOT, row.manifest_path);
+        manifestProjects = await resolveManifestProjects(config.MANIFEST_ROOT, row.manifest_path, undefined, manifestFiles);
+      } catch (error) {
+        request.log.warn({ err: error }, "Unable to resolve every Android manifest project to an immutable commit");
+        return reply.code(422).send({ error: "manifest_upstream_resolution_failed", message: "One or more upstream manifest projects could not be resolved to immutable commits" });
+      }
+      await client.query("BEGIN");
+      const refreshed = await client.query(
+        `SELECT c.updated_at,s.verified_commit_sha,b.manifest_path,b.branch_name
+         FROM forgeos_rom_configurations c
+         JOIN forgeos_devices d ON d.id=c.device_id
+         JOIN forgeos_device_rom_bases b ON b.device_id=d.id AND b.rom_base=c.rom_base
+         JOIN forgeos_device_sources s ON s.device_id=d.id AND s.rom_base=c.rom_base
+           AND s.source_kind='device' AND s.verification_status='verified'
+           AND s.verified_commit_sha=c.validation_report->'deviceTreeSource'->>'commitSha'
+         WHERE c.id=$1 AND c.user_id=$2 AND c.status IN ('validated','queued')
+           AND d.enabled=true AND b.enabled=true
+         ORDER BY s.last_checked_at DESC NULLS LAST LIMIT 1 FOR UPDATE OF c`,
+        [id.data, request.user!.id]
+      );
+      const refreshedRow = refreshed.rows[0];
+      const manifestAfterResolution = await validateRepositoryManifest(config.MANIFEST_ROOT, row.manifest_path);
+      const manifestFilesAfterResolution = await readManifestFiles(config.MANIFEST_ROOT, row.manifest_path);
+      if (!refreshedRow || new Date(refreshedRow.updated_at).getTime() !== new Date(row.updated_at).getTime() ||
+          refreshedRow.verified_commit_sha !== row.verified_commit_sha ||
+          refreshedRow.manifest_path !== row.manifest_path || refreshedRow.branch_name !== row.branch_name ||
+          !manifestAfterResolution.ok || manifestAfterResolution.sha256 !== validatedManifestSha ||
+          canonicalJson(manifestFilesAfterResolution) !== canonicalJson(manifestFiles)) {
+        await client.query("ROLLBACK");
+        return reply.code(409).send({ error: "configuration_changed_during_manifest_resolution", message: "Configuration or manifest changed while upstream revisions were being resolved; validate and retry" });
+      }
       await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [request.user!.id]);
       const existing = await client.query(
         "SELECT id,status,created_at FROM forgeos_build_jobs WHERE configuration_id=$1 AND status IN ('pending','leased')",
@@ -156,6 +210,21 @@ export async function registerBuildRoutes(app: FastifyInstance): Promise<void> {
          ORDER BY source_kind,rom_base NULLS FIRST,repository_url,branch_name`,
         [row.device_id, row.rom_base]
       );
+      const normalizeRepositoryUrl = (value: string) => value.replace(/\/$/, "").replace(/\.git$/i, "").toLowerCase();
+      const explicitPins = [
+        { repositoryUrl: row.repository_url as string, commitSha: row.verified_commit_sha as string },
+        ...sourceInputs.rows.map(source => ({ repositoryUrl: source.repository_url as string, commitSha: source.verified_commit_sha as string }))
+      ];
+      for (const project of manifestProjects) {
+        const matchingPins = explicitPins.filter(source => normalizeRepositoryUrl(source.repositoryUrl) === normalizeRepositoryUrl(project.repositoryUrl));
+        const revisions = new Set(matchingPins.map(source => source.commitSha.toLowerCase()));
+        if (revisions.size > 1) {
+          await client.query("ROLLBACK");
+          return reply.code(409).send({ error: "conflicting_verified_source_revisions", message: "The same upstream repository is pinned to conflicting commits by this configuration" });
+        }
+        const explicitPin = matchingPins[0];
+        if (explicitPin) project.revision = explicitPin.commitSha.toLowerCase();
+      }
       const snapshot = {
         schemaVersion: 1,
         configuration: {
@@ -164,6 +233,8 @@ export async function registerBuildRoutes(app: FastifyInstance): Promise<void> {
         },
         device: { id: row.device_id, codename: row.codename, manufacturer: row.manufacturer, model: row.model, architecture: row.architecture },
         manifest: { path: row.manifest_path, branch: row.branch_name, sha256: pinnedManifest.sha256, content: pinnedManifest.content },
+        manifestFiles,
+        manifestProjects,
         deviceTree: {
           repositoryUrl: row.repository_url, branch: row.source_branch,
           sourcePath: row.source_path, commitSha: row.verified_commit_sha
@@ -213,7 +284,7 @@ export async function registerBuildRoutes(app: FastifyInstance): Promise<void> {
         snapshot_sha256,snapshot->'configuration'->>'name' AS configuration_name,
         snapshot->'device'->>'codename' AS device_codename,
         snapshot->'configuration'->>'romBase' AS rom_base,
-        artifact_sha256,artifact_size_bytes,created_at,started_at,completed_at,updated_at
+        artifact_sha256,artifact_size_bytes,source_lockfile AS "sourceLockfile",source_lockfile_sha256 AS "sourceLockfileSha256",created_at,started_at,completed_at,updated_at
        FROM forgeos_build_jobs WHERE user_id=$1 ORDER BY created_at DESC LIMIT 100`,
       [request.user!.id]
     );
@@ -229,7 +300,7 @@ export async function registerBuildRoutes(app: FastifyInstance): Promise<void> {
         snapshot_sha256,snapshot->'configuration'->>'name' AS configuration_name,
         snapshot->'device'->>'codename' AS device_codename,
         snapshot->'configuration'->>'romBase' AS rom_base,
-        artifact_sha256,artifact_size_bytes,created_at,started_at,completed_at,updated_at
+        artifact_sha256,artifact_size_bytes,source_lockfile AS "sourceLockfile",source_lockfile_sha256 AS "sourceLockfileSha256",created_at,started_at,completed_at,updated_at
        FROM forgeos_build_jobs WHERE id=$1 AND user_id=$2`,
       [id.data, request.user!.id]
     );
@@ -493,6 +564,10 @@ export async function registerBuildRoutes(app: FastifyInstance): Promise<void> {
     if (!id.success || !parsed.success) return reply.code(400).send({ error: "invalid_build_completion" });
     if (!workerLeaseAuthorized(request, reply, parsed.data.leaseToken)) return;
     const artifact = parsed.data.artifact;
+    const sourceLockfileDigest = createHash("sha256").update(canonicalJson(parsed.data.sourceLockfile)).digest("hex");
+    if (sourceLockfileDigest !== parsed.data.sourceLockfileSha256) {
+      return reply.code(422).send({ error: "source_lockfile_digest_mismatch" });
+    }
     try {
       const intent = await query<{ expected_sha256: string; expected_size_bytes: string; object_key: string; snapshot_sha256: string; attempts: number; user_id: string }>(
         `SELECT i.expected_sha256,i.expected_size_bytes,i.object_key,j.snapshot_sha256,j.attempts,j.user_id
@@ -524,10 +599,11 @@ export async function registerBuildRoutes(app: FastifyInstance): Promise<void> {
         const result = await client.query(
           `UPDATE forgeos_build_jobs SET status='succeeded',artifact_object_key=$4,artifact_sha256=$5,
             artifact_size_bytes=$6,artifact_content_type='application/zip',artifact_verified_at=now(),
+            source_lockfile=$7::jsonb,source_lockfile_sha256=$8,
             completed_at=now(),updated_at=now(),lease_token=NULL,lease_expires_at=NULL,worker_id=NULL
            WHERE id=$1 AND status='leased' AND worker_id=$2 AND lease_token=$3 AND lease_expires_at > now()
            RETURNING id,configuration_id,status,attempts,artifact_sha256,artifact_size_bytes,artifact_verified_at,completed_at`,
-          [id.data, parsed.data.workerId, parsed.data.leaseToken, signedArtifact.objectKey, signedArtifact.sha256, signedArtifact.sizeBytes]
+          [id.data, parsed.data.workerId, parsed.data.leaseToken, signedArtifact.objectKey, signedArtifact.sha256, signedArtifact.sizeBytes, JSON.stringify(parsed.data.sourceLockfile), sourceLockfileDigest]
         );
         if (!result.rowCount) {
           await client.query("ROLLBACK");
@@ -537,7 +613,8 @@ export async function registerBuildRoutes(app: FastifyInstance): Promise<void> {
           "INSERT INTO forgeos_build_job_events(build_job_id,attempt,worker_id,event_type,details) VALUES($1,$2,$3,'artifact_verified',$4)",
           [result.rows[0]!.id, result.rows[0]!.attempts, parsed.data.workerId, JSON.stringify({
             inputSha256: artifact.sha256, inputSizeBytes: artifact.sizeBytes,
-            sha256: signedArtifact.sha256, sizeBytes: signedArtifact.sizeBytes, signed: true
+            sha256: signedArtifact.sha256, sizeBytes: signedArtifact.sizeBytes, signed: true,
+            sourceLockfileSha256: sourceLockfileDigest, sourceProjectCount: parsed.data.sourceLockfile.projects.length
           })]
         );
         await client.query("UPDATE forgeos_artifact_upload_intents SET verified_at=now() WHERE build_job_id=$1 AND lease_token=$2 AND verified_at IS NULL", [id.data, parsed.data.leaseToken]);
