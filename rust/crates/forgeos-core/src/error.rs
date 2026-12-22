@@ -10,6 +10,8 @@ pub enum DomainError {
     InvalidDigest,
     #[error("invalid source pin: {0}")]
     InvalidSourcePin(&'static str),
+    #[error("invalid source lockfile: {0}")]
+    InvalidSourceLockfile(&'static str),
     #[error("duplicate source path: {0}")]
     DuplicateSourcePath(String),
 }
