@@ -17,6 +17,7 @@ sha2 = "0.10"
 hex = "0.4"
 quick-xml = { version = "0.38", features = ["serialize"] }
 url = "2.5"
+tokio = { version = "1.44", features = ["process", "time", "rt", "macros"] }
 
 [profile.release]
 opt-level = 3

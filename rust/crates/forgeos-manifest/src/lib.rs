@@ -239,3 +239,79 @@ mod tests {
         assert!(matches!(read_manifest_files(dir.path(),"default.xml"),Err(ManifestError::IncludeCycle(_))));
     }
 }
+
+
+#[derive(Debug, Error)]
+pub enum RemoteLookupError {
+    #[error("unsafe repository URL: {0}")]
+    UnsafeUrl(String),
+    #[error("git ls-remote failed: {0}")]
+    Git(String),
+    #[error("git ls-remote exceeded its 30-second deadline")]
+    Timeout,
+    #[error("git ls-remote returned invalid output")]
+    InvalidOutput,
+}
+
+/// Fetch only the refs needed to resolve a manifest. No shell is involved and
+/// the child process is killed if its deadline expires or the future is dropped.
+pub async fn fetch_remote_refs(repository: &str, revisions: &[String]) -> std::result::Result<HashMap<String, String>, RemoteLookupError> {
+    use std::{process::Stdio, time::Duration};
+    use tokio::{process::Command, time::timeout};
+
+    let url = Url::parse(repository).map_err(|_| RemoteLookupError::UnsafeUrl(repository.into()))?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some()
+        || url.query().is_some() || url.fragment().is_some()
+        || !matches!(url.host_str(), Some("github.com" | "android.googlesource.com" | "gitlab.com")) {
+        return Err(RemoteLookupError::UnsafeUrl(repository.into()));
+    }
+
+    let mut queries = BTreeSet::new();
+    for raw in revisions {
+        let value = revision(raw).map_err(|_| RemoteLookupError::Git("invalid requested revision".into()))?;
+        if value.len() == 40 { continue; }
+        if value.starts_with("refs/heads/") || value.starts_with("refs/tags/") {
+            queries.insert(value.clone());
+            if value.starts_with("refs/tags/") { queries.insert(format!("{value}^{{}}")); }
+        } else {
+            queries.insert(format!("refs/heads/{value}"));
+            queries.insert(format!("refs/tags/{value}"));
+            queries.insert(format!("refs/tags/{value}^{{}}"));
+        }
+    }
+    if queries.is_empty() { return Ok(HashMap::new()); }
+
+    let mut command = Command::new("git");
+    command.arg("ls-remote").arg("--").arg(repository);
+    command.args(&queries);
+    command.env_clear()
+        .env("HOME", "/nonexistent")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(path) = std::env::var_os("PATH") { command.env("PATH", path); }
+    let child = command.spawn().map_err(|error| RemoteLookupError::Git(error.to_string()))?;
+    let output = timeout(Duration::from_secs(30), child.wait_with_output())
+        .await.map_err(|_| RemoteLookupError::Timeout)?
+        .map_err(|error| RemoteLookupError::Git(error.to_string()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(RemoteLookupError::Git(stderr.chars().take(512).collect()));
+    }
+    let stdout = std::str::from_utf8(&output.stdout).map_err(|_| RemoteLookupError::InvalidOutput)?;
+    let mut refs = HashMap::new();
+    for line in stdout.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(sha) = fields.next() else { continue };
+        let Some(name) = fields.next() else { return Err(RemoteLookupError::InvalidOutput) };
+        if fields.next().is_some() || sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(RemoteLookupError::InvalidOutput);
+        }
+        if queries.contains(name) { refs.insert(name.to_owned(), sha.to_ascii_lowercase()); }
+    }
+    Ok(refs)
+}
