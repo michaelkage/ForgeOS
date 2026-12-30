@@ -1,0 +1,44 @@
+name: Canonical JSON compatibility
+on:
+  push:
+    paths:
+      - "testdata/canonical-json/**"
+      - "platform/src/build-queue.ts"
+      - "platform/src/build-queue.test.ts"
+      - "worker-host/**"
+      - "rust/crates/forgeos-core/**"
+      - "Cargo.toml"
+      - ".github/workflows/canonical-compat.yml"
+  pull_request:
+    paths:
+      - "testdata/canonical-json/**"
+      - "platform/src/build-queue.ts"
+      - "platform/src/build-queue.test.ts"
+      - "worker-host/**"
+      - "rust/crates/forgeos-core/**"
+      - "Cargo.toml"
+      - ".github/workflows/canonical-compat.yml"
+permissions:
+  contents: read
+jobs:
+  compatibility:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.x"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: TypeScript canonicalization fixtures
+        run: |
+          npm install --no-audit --no-fund
+          npm test
+        working-directory: platform
+      - name: Go canonicalization fixtures
+        run: go test ./...
+        working-directory: worker-host
+      - name: Rust canonicalization fixtures
+        run: cargo test -p forgeos-core
