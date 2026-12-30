@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"os"
 	"testing"
 )
 
@@ -41,5 +42,31 @@ func TestParseSnapshotRejectsUnsupportedRootAndBuildOptions(t *testing.T){
 	}{
 		v:=validSnapshot();mutate(v);raw:=snapshotBytes(t,v)
 		if _,err:=ParseSnapshot(raw,snapshotDigest(t,raw));err==nil{t.Fatal("expected unsupported build configuration rejection")}
+	}
+}
+
+
+func TestSharedCanonicalJSONFixtures(t *testing.T) {
+	data, err := os.ReadFile("../../../testdata/canonical-json/fixtures.json")
+	if err != nil { t.Fatal(err) }
+	var fixtures []struct {
+		Name string `json:"name"`
+		Input string `json:"input"`
+		Canonical *string `json:"canonical"`
+		SHA256 *string `json:"sha256"`
+	}
+	if err := json.Unmarshal(data, &fixtures); err != nil { t.Fatal(err) }
+	for _, fixture := range fixtures {
+		t.Run(fixture.Name, func(t *testing.T) {
+			canonical, err := canonicalJSON([]byte(fixture.Input))
+			if fixture.Canonical == nil {
+				if err == nil { t.Fatalf("expected canonicalization rejection, got %s", canonical) }
+				return
+			}
+			if err != nil { t.Fatal(err) }
+			if string(canonical) != *fixture.Canonical { t.Fatalf("canonical mismatch: got %q want %q", canonical, *fixture.Canonical) }
+			sum := sha256.Sum256(canonical)
+			if hex.EncodeToString(sum[:]) != *fixture.SHA256 { t.Fatalf("digest mismatch: got %s want %s", hex.EncodeToString(sum[:]), *fixture.SHA256) }
+		})
 	}
 }
