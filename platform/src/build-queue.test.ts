@@ -54,12 +54,14 @@ test("job lease bearer credential is exact, scoped, and rejects malformed header
 });
 
 test("shared canonical JSON fixtures match the cross-language safe-integer contract", () => {
-  const fixtures = JSON.parse(readFileSync(new URL("../../testdata/canonical-json/fixtures.json", import.meta.url), "utf8")) as Array<{name:string;input:string;canonical:string|null}>;
+  const fixtures = JSON.parse(readFileSync(new URL("../../testdata/canonical-json/fixtures.json", import.meta.url), "utf8")) as Array<{name:string;input:string;canonical:string|null;sha256:string|null}>;
   for (const fixture of fixtures) {
     if (fixture.canonical === null) {
       assert.throws(() => canonicalJson(JSON.parse(fixture.input)), TypeError, fixture.name);
     } else {
-      assert.equal(canonicalJson(JSON.parse(fixture.input)), fixture.canonical, fixture.name);
+      const canonical = canonicalJson(JSON.parse(fixture.input));
+      assert.equal(canonical, fixture.canonical, fixture.name);
+      assert.equal(createHash("sha256").update(canonical).digest("hex"), fixture.sha256, fixture.name);
     }
   }
 });

@@ -94,12 +94,16 @@ mod shared_fixture_tests {
     #[test]
     fn shared_canonical_json_fixtures_match_the_cross_language_safe_integer_contract() {
         #[derive(serde::Deserialize)]
-        struct Fixture { name: String, input: String, canonical: Option<String> }
+        struct Fixture { name: String, input: String, canonical: Option<String>, sha256: Option<String> }
         let fixtures: Vec<Fixture> = serde_json::from_str(include_str!("../../../../testdata/canonical-json/fixtures.json")).unwrap();
         for fixture in fixtures {
             let parsed: Value = serde_json::from_str(&fixture.input).unwrap();
             match fixture.canonical {
-                Some(expected) => assert_eq!(canonical_json(&parsed).unwrap(), expected.as_bytes(), "{}", fixture.name),
+                Some(expected) => {
+                    let canonical = canonical_json(&parsed).unwrap();
+                    assert_eq!(canonical, expected.as_bytes(), "{}", fixture.name);
+                    assert_eq!(canonical_json_sha256(&parsed).unwrap(), fixture.sha256.unwrap(), "{}", fixture.name);
+                },
                 None => assert!(canonical_json(&parsed).is_err(), "{}", fixture.name),
             }
         }
