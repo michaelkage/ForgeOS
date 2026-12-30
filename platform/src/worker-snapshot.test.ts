@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { verifyWorkerSnapshot, type WorkerBuildSnapshot } from "./worker-snapshot.js";
+import { canonicalJson, verifyWorkerSnapshot, type WorkerBuildSnapshot } from "./worker-snapshot.js";
+import { readFileSync } from "node:fs";
 
 const manifest = '<manifest><remote name="github" fetch="https://github.com/" /></manifest>';
 const snapshot: WorkerBuildSnapshot = {
@@ -46,13 +47,7 @@ const snapshot: WorkerBuildSnapshot = {
 };
 
 function fingerprint(value: unknown): string {
-  const canonical = (input: unknown): string => {
-    if (input === null || typeof input !== "object") return JSON.stringify(input);
-    if (Array.isArray(input)) return "[" + input.map(canonical).join(",") + "]";
-    const record = input as Record<string, unknown>;
-    return "{" + Object.keys(record).sort().map(key => JSON.stringify(key) + ":" + canonical(record[key])).join(",") + "}";
-  };
-  return createHash("sha256").update(canonical(value)).digest("hex");
+  return createHash("sha256").update(canonicalJson(value)).digest("hex");
 }
 
 test("verifies the immutable snapshot and embedded manifest digest", () => {
@@ -98,4 +93,18 @@ test("rejects unsupported schema versions and excessive source inputs", () => {
     ...snapshot.sourceInputs[0]!, repositoryUrl: "https://github.com/example/kernel-" + i
   })) };
   assert.throws(() => verifyWorkerSnapshot(excessive, fingerprint(excessive)), /too many source inputs/);
+});
+
+
+test("worker snapshot canonicalization matches shared cross-language fixtures", () => {
+  const fixtures = JSON.parse(readFileSync(new URL("../../testdata/canonical-json/fixtures.json", import.meta.url), "utf8")) as Array<{name:string;input:string;canonical:string|null;sha256:string|null}>;
+  for (const fixture of fixtures) {
+    if (fixture.canonical === null) {
+      assert.throws(() => canonicalJson(JSON.parse(fixture.input)), TypeError, fixture.name);
+    } else {
+      const canonical = canonicalJson(JSON.parse(fixture.input));
+      assert.equal(canonical, fixture.canonical, fixture.name);
+      assert.equal(createHash("sha256").update(canonical).digest("hex"), fixture.sha256, fixture.name);
+    }
+  }
 });
