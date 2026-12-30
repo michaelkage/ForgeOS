@@ -97,10 +97,12 @@ func canonicalValue(v any) ([]byte,error) {
 	case map[string]any:
 		keys:=make([]string,0,len(x));for k:=range x{keys=append(keys,k)};sort.Strings(keys)
 		var b bytes.Buffer;b.WriteByte('{')
-		for i,k:=range keys{if i>0{b.WriteByte(',')};kb,_:=json.Marshal(k);vb,e:=canonicalValue(x[k]);if e!=nil{return nil,e};b.Write(kb);b.WriteByte(':');b.Write(vb)}
+		for i,k:=range keys{if i>0{b.WriteByte(',')};kb,e:=canonicalJSONString(k);if e!=nil{return nil,e};vb,e:=canonicalValue(x[k]);if e!=nil{return nil,e};b.Write(kb);b.WriteByte(':');b.Write(vb)}
 		b.WriteByte('}');return b.Bytes(),nil
 	case []any:
 		var b bytes.Buffer;b.WriteByte('[');for i,a:=range x{if i>0{b.WriteByte(',')};z,e:=canonicalValue(a);if e!=nil{return nil,e};b.Write(z)};b.WriteByte(']');return b.Bytes(),nil
+	case string:
+		return canonicalJSONString(x)
 	case json.Number:
 		f,err:=strconv.ParseFloat(string(x),64)
 		if err!=nil || f!=f || f>9007199254740991 || f< -9007199254740991 || f!=float64(int64(f)) { return nil,errors.New("snapshot numbers must be safe integers") }
@@ -108,6 +110,13 @@ func canonicalValue(v any) ([]byte,error) {
 		return []byte(strconv.FormatFloat(f,'f',0,64)),nil
 	default:return json.Marshal(v)
 	}
+}
+func canonicalJSONString(value string) ([]byte,error) {
+	encoded,err:=json.Marshal(value);if err!=nil{return nil,err}
+	for _,pair:=range [][2]string{{`\\u003c`,"<"},{`\\u003e`,">"},{`\\u0026`,"&"},{`\\u2028`,"\u2028"},{`\\u2029`,"\u2029"}} {
+		encoded=bytes.ReplaceAll(encoded,[]byte(pair[0]),[]byte(pair[1]))
+	}
+	return encoded,nil
 }
 func ParseSnapshot(raw []byte, expected string) (Snapshot,error) {
 	var s Snapshot

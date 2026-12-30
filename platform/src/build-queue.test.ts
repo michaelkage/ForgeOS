@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildArtifactSchema, isWorkerLeaseCredentialValid, verifyBuildSnapshot, workerClaimSchema } from "./build-queue.js";
+import { buildArtifactSchema, canonicalJson, isWorkerLeaseCredentialValid, verifyBuildSnapshot, workerClaimSchema } from "./build-queue.js";
+import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 
 const validArtifact = {
