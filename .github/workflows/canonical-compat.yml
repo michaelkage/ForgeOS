@@ -16,6 +16,8 @@ on:
       - "testdata/canonical-json/**"
       - "platform/src/build-queue.ts"
       - "platform/src/build-queue.test.ts"
+      - "platform/src/worker-snapshot.ts"
+      - "platform/src/worker-snapshot.test.ts"
       - "worker-host/**"
       - "rust/crates/forgeos-core/**"
       - "Cargo.toml"
