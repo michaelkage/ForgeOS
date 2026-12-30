@@ -48,5 +48,10 @@
     "name": "html_and_unicode_string_escaping",
     "input": "\"<>&  \"",
     "canonical": "\"<>&  \""
+  },
+  {
+    "name": "non_ascii_object_key_rejected",
+    "input": "{\"é\":1}",
+    "canonical": null
   }
 ]

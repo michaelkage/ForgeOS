@@ -46,6 +46,7 @@ export function canonicalJson(value: unknown): string {
   if (typeof value === "object") {
     const record = value as Record<string, unknown>;
     const keys = Object.keys(record).sort();
+    if (keys.some(key => !/^[\\x00-\\x7f]*$/.test(key))) throw new TypeError("Build snapshot object keys must be ASCII");
     return "{" + keys.map(key => JSON.stringify(key) + ":" + canonicalJson(record[key])).join(",") + "}";
   }
   throw new TypeError("Build snapshot must contain JSON values only");

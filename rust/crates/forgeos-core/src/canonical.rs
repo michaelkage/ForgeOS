@@ -35,6 +35,9 @@ pub fn canonical_json(value: &Value) -> serde_json::Result<Vec<u8>> {
             }
             Value::Object(object) => {
                 let mut keys: Vec<_> = object.keys().collect();
+                if keys.iter().any(|key| !key.is_ascii()) {
+                    return Err(<serde_json::Error as serde::ser::Error>::custom("snapshot object keys must be ASCII"));
+                }
                 keys.sort_unstable();
                 output.push(b'{');
                 for (index, key) in keys.into_iter().enumerate() {

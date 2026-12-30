@@ -96,7 +96,7 @@ func canonicalJSON(raw []byte) ([]byte, error) {
 func canonicalValue(v any) ([]byte,error) {
 	switch x:=v.(type) {
 	case map[string]any:
-		keys:=make([]string,0,len(x));for k:=range x{keys=append(keys,k)};sort.Strings(keys)
+		keys:=make([]string,0,len(x));for k:=range x{for i:=0;i<len(k);i++{if k[i]>=0x80{return nil,errors.New("snapshot object keys must be ASCII")}};keys=append(keys,k)};sort.Strings(keys)
 		var b bytes.Buffer;b.WriteByte('{')
 		for i,k:=range keys{if i>0{b.WriteByte(',')};kb,e:=canonicalJSONString(k);if e!=nil{return nil,e};vb,e:=canonicalValue(x[k]);if e!=nil{return nil,e};b.Write(kb);b.WriteByte(':');b.Write(vb)}
 		b.WriteByte('}');return b.Bytes(),nil
