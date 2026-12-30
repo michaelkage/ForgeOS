@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -189,4 +190,33 @@ func validGitHubURL(value string)bool{
 	u,err:=url.Parse(value);if err!=nil||u.Scheme!="https"||u.Host!="github.com"||u.User!=nil||u.RawQuery!=""||u.Fragment!=""{return false}
 	parts:=strings.Split(strings.Trim(u.Path,"/"),"/")
 	return len(parts)==2&&githubPartPattern.MatchString(parts[0])&&githubPartPattern.MatchString(parts[1])&&!strings.Contains(parts[0],"..")&&!strings.Contains(parts[1],"..")
+}
+
+
+func validateManifestFileGraph(root string, files []manifestFileSnapshot) error {
+	byPath := make(map[string]manifestFileSnapshot, len(files))
+	for _, file := range files { byPath[file.Path] = file }
+	visited := make(map[string]bool, len(files))
+	var visit func(string) error
+	visit = func(name string) error {
+		if visited[name] { return fmt.Errorf("manifest include cycle at %s", name) }
+		file, ok := byPath[name]
+		if !ok { return fmt.Errorf("manifest snapshot omits included file %s", name) }
+		visited[name] = true
+		var document struct {
+			XMLName xml.Name `xml:"manifest"`
+			Includes []struct { Name string `xml:"name,attr"` } `xml:"include"`
+		}
+		if err := xml.Unmarshal([]byte(file.Content), &document); err != nil || document.XMLName.Local != "manifest" {
+			return fmt.Errorf("manifest snapshot contains invalid XML: %s", name)
+		}
+		for _, include := range document.Includes {
+			if include.Name == "" || !safeRelativePath(include.Name) { return fmt.Errorf("manifest contains an unsafe include path in %s", name) }
+			if err := visit(include.Name); err != nil { return err }
+		}
+		return nil
+	}
+	if err := visit(root); err != nil { return err }
+	if len(visited) != len(files) { return errors.New("manifest snapshot contains files outside the selected include graph") }
+	return nil
 }
