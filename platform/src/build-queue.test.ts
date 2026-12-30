@@ -72,7 +72,7 @@ test("shared canonical JSON fixtures match the safe-integer cross-language contr
   for (const fixture of fixtures) {
     const value = JSON.parse(fixture.input) as unknown;
     if (fixture.canonical === null) {
-      assert.throws(() => canonicalJson(value), undefined, fixture.name);
+      assert.throws(() => canonicalJson(value), TypeError, fixture.name);
       continue;
     }
     const actual = canonicalJson(value);
