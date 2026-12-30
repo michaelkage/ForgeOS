@@ -11,8 +11,19 @@ use sha2::{Digest, Sha256};
 pub fn canonical_json(value: &Value) -> serde_json::Result<Vec<u8>> {
     fn write(value: &Value, output: &mut Vec<u8>) -> serde_json::Result<()> {
         match value {
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            Value::Null | Value::Bool(_) | Value::String(_) => {
                 output.extend_from_slice(&serde_json::to_vec(value)?);
+            }
+            Value::Number(number) => {
+                let numeric = number.as_f64().ok_or_else(|| <serde_json::Error as serde::ser::Error>::custom("number is outside the supported range"))?;
+                if !numeric.is_finite() || numeric.fract() != 0.0 || numeric.abs() > 9_007_199_254_740_991.0 {
+                    return Err(<serde_json::Error as serde::ser::Error>::custom("snapshot numbers must be safe integers"));
+                }
+                if numeric == 0.0 {
+                    output.push(b'0');
+                } else {
+                    output.extend_from_slice(format!("{numeric:.0}").as_bytes());
+                }
             }
             Value::Array(items) => {
                 output.push(b'[');
@@ -70,5 +81,24 @@ mod tests {
             canonical_json_sha256(&value).unwrap(),
             "43258cff783fe7036d8a43033f830adfc60ec037382473548ac742b888292777",
         );
+    }
+}
+
+#[cfg(test)]
+mod shared_fixture_tests {
+    use super::*;
+
+    #[test]
+    fn shared_canonical_json_fixtures_match_the_cross_language_safe_integer_contract() {
+        #[derive(serde::Deserialize)]
+        struct Fixture { name: String, input: String, canonical: Option<String> }
+        let fixtures: Vec<Fixture> = serde_json::from_str(include_str!("../../../../testdata/canonical-json/fixtures.json")).unwrap();
+        for fixture in fixtures {
+            let parsed: Value = serde_json::from_str(&fixture.input).unwrap();
+            match fixture.canonical {
+                Some(expected) => assert_eq!(canonical_json(&parsed).unwrap(), expected.as_bytes(), "{}", fixture.name),
+                None => assert!(canonical_json(&parsed).is_err(), "{}", fixture.name),
+            }
+        }
     }
 }

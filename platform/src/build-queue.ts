@@ -35,9 +35,9 @@ const uploadIntentSchema = leaseSchema.extend({
 }).strict();
 const MAX_ACTIVE_BUILD_JOBS_PER_USER = 2;
 
-function canonicalJson(value: unknown): string {
+export function canonicalJson(value: unknown): string {
   if (value === null || typeof value === "string" || typeof value === "boolean" || typeof value === "number") {
-    if (typeof value === "number" && !Number.isFinite(value)) throw new TypeError("Non-finite number in build snapshot");
+    if (typeof value === "number" && !Number.isSafeInteger(value)) throw new TypeError("Build snapshot numbers must be safe integers");
     const encoded = JSON.stringify(value);
     if (encoded === undefined) throw new TypeError("Unable to serialize build snapshot value");
     return encoded;
