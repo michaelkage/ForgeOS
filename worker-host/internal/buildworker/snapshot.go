@@ -113,7 +113,7 @@ func canonicalValue(v any) ([]byte,error) {
 }
 func canonicalJSONString(value string) ([]byte,error) {
 	encoded,err:=json.Marshal(value);if err!=nil{return nil,err}
-	for _,pair:=range [][2]string{{`\\u003c`,"<"},{`\\u003e`,">"},{`\\u0026`,"&"},{`\\u2028`,"\u2028"},{`\\u2029`,"\u2029"}} {
+	for _,pair:=range [][2]string{{`\u003c`,"<"},{`\u003e`,">"},{`\u0026`,"&"},{`\u2028`,"\u2028"},{`\u2029`,"\u2029"}} {
 		encoded=bytes.ReplaceAll(encoded,[]byte(pair[0]),[]byte(pair[1]))
 	}
 	return encoded,nil
