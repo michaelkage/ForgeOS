@@ -9,6 +9,9 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os"
+	"math"
+	"strconv"
 	"path"
 	"regexp"
 	"sort"
@@ -93,15 +96,34 @@ func canonicalJSON(raw []byte) ([]byte, error) {
 }
 func canonicalValue(v any) ([]byte,error) {
 	switch x:=v.(type) {
+	case json.Number:
+		n,err:=strconv.ParseFloat(string(x),64)
+		if err!=nil||math.IsNaN(n)||math.IsInf(n,0)||math.Trunc(n)!=n||math.Abs(n)>9007199254740991 {
+			return nil,errors.New("snapshot numbers must be safe integers")
+		}
+		if n==0{return []byte("0"),nil}
+		return []byte(strconv.FormatFloat(n,'f',0,64)),nil
 	case map[string]any:
-		keys:=make([]string,0,len(x));for k:=range x{keys=append(keys,k)};sort.Strings(keys)
+		keys:=make([]string,0,len(x));for k:=range x{if !isASCII(k){return nil,errors.New("snapshot object keys must be ASCII")};keys=append(keys,k)};sort.Strings(keys)
 		var b bytes.Buffer;b.WriteByte('{')
-		for i,k:=range keys{if i>0{b.WriteByte(',')};kb,_:=json.Marshal(k);vb,e:=canonicalValue(x[k]);if e!=nil{return nil,e};b.Write(kb);b.WriteByte(':');b.Write(vb)}
+		for i,k:=range keys{if i>0{b.WriteByte(',')};kb,e:=canonicalJSONString(k);if e!=nil{return nil,e};vb,e:=canonicalValue(x[k]);if e!=nil{return nil,e};b.Write(kb);b.WriteByte(':');b.Write(vb)}
 		b.WriteByte('}');return b.Bytes(),nil
 	case []any:
 		var b bytes.Buffer;b.WriteByte('[');for i,a:=range x{if i>0{b.WriteByte(',')};z,e:=canonicalValue(a);if e!=nil{return nil,e};b.Write(z)};b.WriteByte(']');return b.Bytes(),nil
+	case string:
+		return canonicalJSONString(x)
 	default:return json.Marshal(v)
 	}
+}
+func isASCII(value string)bool{for i:=0;i<len(value);i++{if value[i]>0x7f{return false}};return true}
+func canonicalJSONString(value string)([]byte,error){
+	var buffer bytes.Buffer
+	encoder:=json.NewEncoder(&buffer);encoder.SetEscapeHTML(false)
+	if err:=encoder.Encode(value);err!=nil{return nil,err}
+	encoded:=bytes.TrimSuffix(buffer.Bytes(),[]byte("\n"))
+	encoded=bytes.ReplaceAll(encoded,[]byte("\\u2028"),[]byte("\u2028"))
+	encoded=bytes.ReplaceAll(encoded,[]byte("\\u2029"),[]byte("\u2029"))
+	return append([]byte(nil),encoded...),nil
 }
 func ParseSnapshot(raw []byte, expected string) (Snapshot,error) {
 	var s Snapshot
