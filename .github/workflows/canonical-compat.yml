@@ -23,6 +23,20 @@ permissions:
 jobs:
   compatibility:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: forgeos
+          POSTGRES_PASSWORD: forgeos_test
+          POSTGRES_DB: forgeos_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U forgeos -d forgeos_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     env:
       DATABASE_URL: postgres://forgeos:forgeos_test@127.0.0.1:5432/forgeos_test
     steps:
