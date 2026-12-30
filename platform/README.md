@@ -12,6 +12,7 @@ This service adds account authentication, administrator-managed device profiles,
 - Per-device ROM base compatibility records tied to manifest paths and branches.
 - User-owned ROM configurations with draft, save, update, and validate operations.
 - XML manifest syntax checks, root element checks, safe project path checks, and duplicate project path checks.
+- Enqueue-time immutable source resolution for every active Android Repo manifest project, including nested include files. Mutable branch/tag refs are resolved to full commit SHAs across GitHub, Android Gitiles, and GitLab; the complete manifest file set and project lock are stored in the immutable job snapshot and enforced by the worker.
 - Durable build-job queue with immutable configuration/source snapshots, SHA-256 fingerprints, owner-scoped status/cancellation, authenticated worker claims, expiring leases, heartbeats, retry limits, and artifact metadata validation. Android execution remains disabled by default.
 - Provider-neutral disposable worker contract with fail-closed capability checks, immutable worker image digest pinning, bounded resource requests, job-attempt binding, and instance identity validation. This is an adapter contract and validation layer, not a cloud VM implementation.
 - Disposable worker lifecycle helper that always requests VM termination after the job operation and requires provider inspection to confirm the instance is stopped; teardown failure prevents success from being returned.
@@ -25,7 +26,7 @@ No device records are seeded. A maintainer registers a device-tree GitHub reposi
 
 ## Requirements and setup
 
-Requirements: Node.js 22+, PostgreSQL 15+, npm.
+Requirements: Node.js 22+, PostgreSQL 15+, npm, and Git 2.39+ (the platform resolves upstream manifest refs with `git ls-remote`).
 
 From this directory:
 
@@ -36,6 +37,8 @@ From this directory:
     psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/003_build_queue.sql
     psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/004_artifact_storage.sql
     psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/005_build_job_events.sql
+    psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/006_guest_bootstrap_credentials.sql
+    psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/007_source_lockfiles.sql
     npm install
     npm run typecheck
     npm test
@@ -131,7 +134,7 @@ Never put signing keys, Git credentials, vendor blobs, or build secrets in this 
 
 ### Build queue and worker protocol
 
-Apply migrations `003_build_queue.sql`, `004_artifact_storage.sql`, and `005_build_job_events.sql`. Build submission is disabled unless both `ENABLE_ANDROID_BUILDS=true` and a `BUILD_WORKER_SHARED_SECRET` of at least 32 characters are configured. The server refuses startup if builds are enabled without the secret.
+Apply migrations `001_auth_devices_configs.sql` through `007_source_lockfiles.sql` in numerical order, including `006_guest_bootstrap_credentials.sql` and `007_source_lockfiles.sql`, before starting this API version. Build submission is disabled unless both `ENABLE_ANDROID_BUILDS=true` and a `BUILD_WORKER_SHARED_SECRET` of at least 32 characters are configured. The server refuses startup if builds are enabled without the secret.
 
 A user can enqueue only a configuration whose latest validation report is valid and whose device and ROM base remain enabled. The queue captures the configuration, exact manifest XML bytes and SHA-256, verified device-tree repository/branch/commit, and all additional verified kernel/vendor source inputs applicable to the selected ROM base into a canonical JSON snapshot and stores its SHA-256 fingerprint. Canonical JSON recursively sorts object keys, preserves array order, and serializes only JSON values. PostgreSQL prevents updates to job identity, ownership, configuration association, snapshot, fingerprint, and creation timestamp. Workers should independently recompute the fingerprint before using the snapshot. A partial unique index prevents more than one pending or leased job per configuration. The API limits each account to two active jobs across distinct configurations. Worker claims must declare supported CPU architectures and ROM bases, so incompatible jobs are not leased.
 

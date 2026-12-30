@@ -45,7 +45,7 @@ export interface WorkerBuildSnapshot {
 
 function canonicalJson(value: unknown): string {
   if (value === null || typeof value === "string" || typeof value === "boolean" || typeof value === "number") {
-    if (typeof value === "number" && !Number.isFinite(value)) throw new TypeError("Snapshot contains a non-finite number");
+    if (typeof value === "number" && !Number.isSafeInteger(value)) throw new TypeError("Snapshot numbers must be safe integers");
     const encoded = JSON.stringify(value);
     if (encoded === undefined) throw new TypeError("Snapshot contains an unsupported value");
     return encoded;
@@ -53,7 +53,9 @@ function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
   if (typeof value === "object") {
     const record = value as Record<string, unknown>;
-    return "{" + Object.keys(record).sort().map(key => JSON.stringify(key) + ":" + canonicalJson(record[key])).join(",") + "}";
+    const keys = Object.keys(record).sort();
+    if (keys.some(key => !/^[\x00-\x7f]*$/.test(key))) throw new TypeError("Snapshot object keys must be ASCII");
+    return "{" + keys.map(key => JSON.stringify(key) + ":" + canonicalJson(record[key])).join(",") + "}";
   }
   throw new TypeError("Snapshot must contain JSON values only");
 }

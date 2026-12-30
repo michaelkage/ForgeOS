@@ -15,7 +15,13 @@ import { deviceSourceSchema, verifyDeviceSource } from "./device-resolver.js";
 import { registerBuildRoutes } from "./build-queue.js";
 import { registerGuestBootstrapRoutes } from "./guest-bootstrap-credentials.js";
 
-const app = Fastify({ logger: true, trustProxy: config.TRUST_PROXY.length ? config.TRUST_PROXY : false, bodyLimit: 256 * 1024 });
+// Fail closed when the API expects source provenance columns that have not been migrated.
+await query("SELECT source_lockfile,source_lockfile_sha256 FROM forgeos_build_jobs LIMIT 0").catch(error => {
+  console.error("ForgeOS database schema is missing required migrations; apply migrations 001 through 007 before starting the API.", error);
+  process.exit(1);
+});
+
+const app = Fastify({ logger: true, trustProxy: config.TRUST_PROXY.length ? config.TRUST_PROXY : false, bodyLimit: 3 * 1024 * 1024 });
 await app.register(helmet, {
   contentSecurityPolicy: {
     directives: {

@@ -122,29 +122,38 @@ func isForbiddenEgress(p netip.Prefix) bool {
 
 func (r *LinuxRuntime) Provision(req ProvisionRequest,id string) error {
 	r.mu.Lock();defer r.mu.Unlock()
+	provisionCtx, cancelProvision := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancelProvision()
 	if !instancePattern.MatchString(id){return errors.New("invalid instance ID")}
 	if err:=validateRequest(req);err!=nil{return err}
 	if err:=r.verifyResourceCapacity(req.Resources);err!=nil{return err}
-	if err:=r.preflight();err!=nil{return err}
+	if err:=r.preflight();err!=nil{return err};if err:=provisionCtx.Err();err!=nil{return fmt.Errorf("VM provisioning deadline exceeded during preflight: %w",err)}
 	if err:=regularRootOwned(r.cfg.JailerPath);err!=nil{return fmt.Errorf("jailer binary rejected: %w",err)}
 	if err:=regularRootOwned(r.cfg.FirecrackerPath);err!=nil{return fmt.Errorf("Firecracker binary rejected: %w",err)}
 	kernel:=r.cfg.KernelPaths[req.Architecture];baseImage:=r.cfg.ImagePaths[req.ImageDigest];cidrs,ok:=r.cfg.EgressPolicies[req.EgressPolicyID]
 	if kernel==""||baseImage==""||!ok{return errors.New("architecture, immutable image digest, or egress policy is not allowlisted")}
-	if err:=verifyImageDigest(baseImage,req.ImageDigest);err!=nil{return err}
+	if err:=verifyImageDigest(provisionCtx,baseImage,req.ImageDigest);err!=nil{return err}
 	if err:=regularRootOwned(kernel);err!=nil{return fmt.Errorf("kernel image rejected: %w",err)}
 	if err:=regularRootOwned(baseImage);err!=nil{return fmt.Errorf("root filesystem image rejected: %w",err)}
 	meta,err:=r.makeMeta(req,id);if err!=nil{return err}
 	meta.Phase="provisioning"
-	rollback:=func(cause error)error{meta.Phase="terminating";r.terminating[id]=true;_ = r.writeMeta(meta);cleanupErr:=r.cleanup(meta);return errors.Join(cause,cleanupErr)}
+	rollback:=func(cause error)error{
+		meta.Phase="terminating"
+		r.terminating[id]=true
+		if persistErr:=r.writeMeta(meta);persistErr!=nil {
+			return errors.Join(cause,fmt.Errorf("persist rollback teardown intent: %w",persistErr))
+		}
+		return errors.Join(cause,r.cleanup(meta))
+	}
 	meta.Resources=req.Resources;meta.EgressPolicyID=req.EgressPolicyID
 	if err:=os.MkdirAll(filepath.Join(r.cfg.StateDir,id),0700);err!=nil{return err}
 	if err:=r.writeMeta(meta);err!=nil{_ = os.RemoveAll(filepath.Join(r.cfg.StateDir,id));return err}
-	if err:=r.createEncryptedDisk(meta,req.Resources.DiskGiB,baseImage);err!=nil{return rollback(err)}
-	if err:=r.createCgroup(meta,req.Resources);err!=nil{return rollback(err)}
-	if err:=r.setupNetwork(meta,cidrs);err!=nil{return rollback(err)}
-	if err:=r.launchFirecracker(meta,req,kernel);err!=nil{return rollback(err)}
+	if err:=r.createEncryptedDisk(provisionCtx,meta,req.Resources.DiskGiB,baseImage);err!=nil{return rollback(err)}
+	if err:=provisionCtx.Err();err!=nil{return rollback(fmt.Errorf("provisioning deadline exceeded before cgroup setup: %w",err))};if err:=r.createCgroup(meta,req.Resources);err!=nil{return rollback(err)}
+	if err:=r.setupNetwork(provisionCtx,meta,cidrs);err!=nil{return rollback(err)}
+	if err:=r.launchFirecracker(provisionCtx,meta,req,kernel);err!=nil{return rollback(err)}
 	pid,err:=r.findFirecrackerPID(meta);if err!=nil{return rollback(err)};meta.FirecrackerPID=pid;if err:=r.writeMeta(meta);err!=nil{return rollback(err)}
-	if err:=r.sendBootstrap(meta,req);err!=nil{return rollback(err)}
+	if err:=provisionCtx.Err();err!=nil{return rollback(fmt.Errorf("provisioning deadline exceeded before guest bootstrap: %w",err))};if err:=r.sendBootstrap(provisionCtx,meta,req);err!=nil{return rollback(err)}
 	meta.Phase="running";if err:=r.writeMeta(meta);err!=nil{return rollback(err)}
 	profile:=IsolationProfile{
 		FirecrackerMicroVM:true,DedicatedKernel:true,Jailer:true,NonRootVMM:true,NoHostMounts:true,
@@ -163,20 +172,34 @@ func (r *LinuxRuntime) Evidence(id string)(IsolationProfile,error){
 
 func (r *LinuxRuntime) Inspect(id string)(string,error){
 	r.mu.Lock();defer r.mu.Unlock()
-	meta,err:=r.readMeta(id);if err!=nil { if os.IsNotExist(err){return "stopped",nil};return "unknown",err }
+	meta,err:=r.readMeta(id);if err!=nil {
+		if os.IsNotExist(err){
+			if _,statErr:=os.Lstat(filepath.Join(r.cfg.StateDir,id));os.IsNotExist(statErr){return "stopped",nil}
+			return "unknown",errors.New("instance state exists without recovery metadata")
+		}
+		return "unknown",err
+	}
 	if meta.Phase!="running"||r.terminating[id]{return "unknown",nil}
-	if time.Now().After(meta.Deadline){meta.Phase="terminating";r.terminating[id]=true;_ = r.writeMeta(meta);if err:=r.cleanup(meta);err!=nil{return "unknown",err};return "stopped",nil}
+	if time.Now().After(meta.Deadline){meta.Phase="terminating";r.terminating[id]=true;if err:=r.writeMeta(meta);err!=nil{return "unknown",fmt.Errorf("persist teardown intent: %w",err)};if err:=r.cleanup(meta);err!=nil{return "unknown",err};return "stopped",nil}
 	procs,err:=os.ReadFile(filepath.Join(meta.CgroupPath,"cgroup.procs"));if err!=nil{return "unknown",err}
-	if len(bytes.TrimSpace(procs))==0{meta.Phase="terminating";r.terminating[id]=true;_ = r.writeMeta(meta);if err:=r.cleanup(meta);err!=nil{return "unknown",err};return "stopped",nil}
+	if len(bytes.TrimSpace(procs))==0{meta.Phase="terminating";r.terminating[id]=true;if err:=r.writeMeta(meta);err!=nil{return "unknown",fmt.Errorf("persist teardown intent: %w",err)};if err:=r.cleanup(meta);err!=nil{return "unknown",err};return "stopped",nil}
 	state,err:=r.firecrackerState(meta);if err!=nil{return "unknown",nil}
 	if state=="Running"{return "running",nil}
-	meta.Phase="terminating";r.terminating[id]=true;_ = r.writeMeta(meta);if err:=r.cleanup(meta);err!=nil{return "unknown",err};return "stopped",nil
+	meta.Phase="terminating";r.terminating[id]=true;if err:=r.writeMeta(meta);err!=nil{return "unknown",fmt.Errorf("persist teardown intent: %w",err)};if err:=r.cleanup(meta);err!=nil{return "unknown",err};return "stopped",nil
 }
 
 func (r *LinuxRuntime) Terminate(id string)error{
 	r.mu.Lock();defer r.mu.Unlock()
-	meta,err:=r.readMeta(id);if err!=nil {if os.IsNotExist(err){return nil};return err}
-	meta.Phase="terminating";r.terminating[id]=true;if err:=r.writeMeta(meta);err!=nil{return errors.Join(err,r.cleanup(meta))}
+	if !instancePattern.MatchString(id){return errors.New("invalid instance ID")}
+	meta,err:=r.readMeta(id)
+	if os.IsNotExist(err){
+		statePath:=filepath.Join(r.cfg.StateDir,id)
+		if _,statErr:=os.Lstat(statePath);os.IsNotExist(statErr){return nil}
+		return errors.New("instance state exists without recovery metadata; refusing unverified teardown")
+	}
+	if err!=nil{return err}
+	meta.Phase="terminating";r.terminating[id]=true
+	if err:=r.writeMeta(meta);err!=nil{return fmt.Errorf("persist termination intent: %w",err)}
 	if err:=r.cleanup(meta);err!=nil{return err}
 	return nil
 }
@@ -260,9 +283,44 @@ func regularRootOwned(path string)error{
 
 func (r *LinuxRuntime) makeMeta(req ProvisionRequest,id string)(runtimeMeta,error){
 	sum:=sha256.Sum256([]byte(id))
-	usedUID:=map[int]bool{};usedNet:=map[string]bool{}
-	entries,_:=os.ReadDir(r.cfg.StateDir)
-	for _,entry:=range entries{if !entry.IsDir(){continue};b,e:=os.ReadFile(filepath.Join(r.cfg.StateDir,entry.Name(),"runtime.json"));if e!=nil{continue};var old runtimeMeta;if json.Unmarshal(b,&old)==nil{usedUID[old.UID]=true;usedNet[old.NetworkCIDR]=true}}
+	usedUID := map[int]bool{}
+	usedNet := map[string]bool{}
+	entries, err := os.ReadDir(r.cfg.StateDir)
+	if err != nil {
+		return runtimeMeta{}, fmt.Errorf("enumerate existing VM allocations: %w", err)
+	}
+	for _, entry := range entries {
+		if !instancePattern.MatchString(entry.Name()) {
+			continue
+		}
+		if entry.Name() == id {
+			return runtimeMeta{}, fmt.Errorf("VM instance %s already has persisted state; refusing to reuse its identity or resources", id)
+		}
+		if !entry.IsDir() {
+			return runtimeMeta{}, fmt.Errorf("VM allocation path %s is not a real directory", entry.Name())
+		}
+		metaPath := filepath.Join(r.cfg.StateDir, entry.Name(), "runtime.json")
+		data, err := os.ReadFile(metaPath)
+		if err != nil {
+			return runtimeMeta{}, fmt.Errorf("cannot safely allocate resources while VM %s metadata is unavailable: %w", entry.Name(), err)
+		}
+		var old runtimeMeta
+		if err := json.Unmarshal(data, &old); err != nil {
+			return runtimeMeta{}, fmt.Errorf("cannot safely allocate resources while VM %s metadata is corrupt: %w", entry.Name(), err)
+		}
+		network, networkErr := netip.ParsePrefix(old.NetworkCIDR)
+		if old.ID != entry.Name() ||
+			old.UID < r.cfg.VMMUIDBase || old.UID >= r.cfg.VMMUIDBase+2000 ||
+			old.GID != r.cfg.VMMGIDBase+(old.UID-r.cfg.VMMUIDBase) ||
+			networkErr != nil || !network.Addr().Is4() || network.Bits() != 30 || network != network.Masked() {
+			return runtimeMeta{}, fmt.Errorf("VM %s metadata contains an invalid resource allocation", entry.Name())
+		}
+		if usedUID[old.UID] || usedNet[old.NetworkCIDR] {
+			return runtimeMeta{}, fmt.Errorf("VM %s metadata conflicts with another persisted resource allocation", entry.Name())
+		}
+		usedUID[old.UID] = true
+		usedNet[old.NetworkCIDR] = true
+	}
 	slot:=int(sum[0])<<8|int(sum[1]);slot%=2000;uid,gid:=0,0
 	for n:=0;n<2000;n++{candidate:=(slot+n)%2000;u:=r.cfg.VMMUIDBase+candidate;if usedUID[u]{continue};g:=r.cfg.VMMGIDBase+candidate;if _,e:=user.LookupId(strconv.Itoa(u));e==nil{continue};if _,e:=user.LookupGroupId(strconv.Itoa(g));e==nil{continue};uid=u;gid=g;break}
 	if uid==0||gid==0{return runtimeMeta{},errors.New("no free per-VM VMM identity remains")}
@@ -291,24 +349,24 @@ func (r *LinuxRuntime) createCgroup(m runtimeMeta,res Resources)error{
 	return nil
 }
 
-func (r *LinuxRuntime) createEncryptedDisk(m runtimeMeta,diskGiB int,baseImage string)error{
+func (r *LinuxRuntime) createEncryptedDisk(ctx context.Context,m runtimeMeta,diskGiB int,baseImage string)error{
 	f,err:=os.OpenFile(m.DiskPath,os.O_CREATE|os.O_EXCL|os.O_RDWR,0600);if err!=nil{return err}
-	if err=f.Truncate(int64(diskGiB)*1024*1024*1024);err!=nil{_ = f.Close();return err};_ = f.Close();if err:=run(context.Background(),"/usr/bin/fallocate","-l",strconv.FormatInt(int64(diskGiB)*1024*1024*1024,10),m.DiskPath);err!=nil{return fmt.Errorf("reserve physical encrypted disk capacity: %w",err)}
+	if err=f.Truncate(int64(diskGiB)*1024*1024*1024);err!=nil{_ = f.Close();return err};_ = f.Close();if err:=run(ctx,"/usr/bin/fallocate","-l",strconv.FormatInt(int64(diskGiB)*1024*1024*1024,10),m.DiskPath);err!=nil{return fmt.Errorf("reserve physical encrypted disk capacity: %w",err)}
 	key:=make([]byte,64);if _,err:=rand.Read(key);err!=nil{return err};defer func(){for i:=range key{key[i]=0}}()
-	if err:=runInput(context.Background(),"/usr/sbin/cryptsetup",key,"luksFormat","--batch-mode","--type","luks2","--key-file","-",m.DiskPath);err!=nil{return fmt.Errorf("encrypt ephemeral disk: %w",err)}
-	if err:=runInput(context.Background(),"/usr/sbin/cryptsetup",key,"open","--key-file","-",m.DiskPath,m.Mapper);err!=nil{return err}
+	if err:=runInput(ctx,"/usr/sbin/cryptsetup",key,"luksFormat","--batch-mode","--type","luks2","--key-file","-",m.DiskPath);err!=nil{return fmt.Errorf("encrypt ephemeral disk: %w",err)}
+	if err:=runInput(ctx,"/usr/sbin/cryptsetup",key,"open","--key-file","-",m.DiskPath,m.Mapper);err!=nil{return err}
 	m.Opened=true
 	device:=filepath.Join("/dev/mapper",m.Mapper)
-	if err:=run(context.Background(),"/usr/sbin/mkfs.ext4","-F","-m","0",device);err!=nil{return err}
+	if err:=run(ctx,"/usr/sbin/mkfs.ext4","-F","-m","0",device);err!=nil{return err}
 	if err:=os.MkdirAll(m.JailDir,0700);err!=nil{return err}
-	if err:=run(context.Background(),"/usr/bin/mount",device,m.JailDir);err!=nil{return err}
+	if err:=run(ctx,"/usr/bin/mount",device,m.JailDir);err!=nil{return err}
 	m.Mounted=true
 	root:=filepath.Join(m.JailDir,"root")
 	for _,p:=range []string{root,filepath.Join(root,"boot"),filepath.Join(root,"run"),filepath.Join(root,"var"),filepath.Join(root,"var/lib"),filepath.Join(root,"var/lib/forgeos")}{if err:=os.MkdirAll(p,0750);err!=nil{return err};if err:=os.Chown(p,m.UID,m.GID);err!=nil{return err}}
 	target:=filepath.Join(root,"var/lib/forgeos/rootfs.ext4")
 	src,err:=os.Open(baseImage);if err!=nil{return err};defer src.Close()
 	dst,err:=os.OpenFile(target,os.O_CREATE|os.O_EXCL|os.O_WRONLY,0600);if err!=nil{return err}
-	written,copyErr:=io.Copy(dst,src);closeErr:=dst.Close();if copyErr!=nil{return copyErr};if closeErr!=nil{return closeErr};if written>=int64(diskGiB)*1024*1024*1024{return errors.New("immutable root filesystem does not fit encrypted ephemeral disk")}
+	written,copyErr:=copyWithContext(ctx,dst,src);closeErr:=dst.Close();if copyErr!=nil{return copyErr};if closeErr!=nil{return closeErr};if written>=int64(diskGiB)*1024*1024*1024{return errors.New("immutable root filesystem does not fit encrypted ephemeral disk")}
 	if err:=os.Chown(target,m.UID,m.GID);err!=nil{return err}
 	baseInfo,err:=os.Stat(baseImage);if err!=nil{return err}
 	workspaceBytes:=int64(diskGiB)*1024*1024*1024-baseInfo.Size()-2*1024*1024*1024
@@ -316,27 +374,27 @@ func (r *LinuxRuntime) createEncryptedDisk(m runtimeMeta,diskGiB int,baseImage s
 	workspacePath:=filepath.Join(root,"var/lib/forgeos/workspace.ext4")
 	workspace,err:=os.OpenFile(workspacePath,os.O_CREATE|os.O_EXCL|os.O_RDWR,0600);if err!=nil{return err}
 	if err=workspace.Truncate(workspaceBytes);err!=nil{_ = workspace.Close();return err};if err=workspace.Close();err!=nil{return err}
-	if err:=run(context.Background(),"/usr/sbin/mkfs.ext4","-F","-m","0",workspacePath);err!=nil{return fmt.Errorf("format encrypted guest workspace: %w",err)}
+	if err:=run(ctx,"/usr/sbin/mkfs.ext4","-F","-m","0",workspacePath);err!=nil{return fmt.Errorf("format encrypted guest workspace: %w",err)}
 	if err:=os.Chown(workspacePath,m.UID,m.GID);err!=nil{return err}
 	return nil
 }
 
-func (r *LinuxRuntime) setupNetwork(m runtimeMeta,cidrs []string)error{
-	if err:=run(context.Background(),"/usr/sbin/ip","netns","add",m.NetNS);err!=nil{return err}
-	if err:=run(context.Background(),"/usr/sbin/ip","link","add",m.HostVeth,"type","veth","peer","name",m.GuestVeth);err!=nil{return err}
-	if err:=run(context.Background(),"/usr/sbin/ip","link","set",m.GuestVeth,"netns",m.NetNS);err!=nil{return err}
-	if err:=run(context.Background(),"/usr/sbin/ip","addr","add",m.HostVethIP+"/30","dev",m.HostVeth);err!=nil{return err}
-	if err:=run(context.Background(),"/usr/sbin/ip","link","set",m.HostVeth,"up");err!=nil{return err}
-	ns:=func(args ...string)error{return run(context.Background(),"/usr/sbin/ip",append([]string{"netns","exec",m.NetNS,"ip"},args...)...)}
+func (r *LinuxRuntime) setupNetwork(ctx context.Context,m runtimeMeta,cidrs []string)error{
+	if err:=run(ctx,"/usr/sbin/ip","netns","add",m.NetNS);err!=nil{return err}
+	if err:=run(ctx,"/usr/sbin/ip","link","add",m.HostVeth,"type","veth","peer","name",m.GuestVeth);err!=nil{return err}
+	if err:=run(ctx,"/usr/sbin/ip","link","set",m.GuestVeth,"netns",m.NetNS);err!=nil{return err}
+	if err:=run(ctx,"/usr/sbin/ip","addr","add",m.HostVethIP+"/30","dev",m.HostVeth);err!=nil{return err}
+	if err:=run(ctx,"/usr/sbin/ip","link","set",m.HostVeth,"up");err!=nil{return err}
+	ns:=func(args ...string)error{return run(ctx,"/usr/sbin/ip",append([]string{"netns","exec",m.NetNS,"ip"},args...)...)}
 	if err:=ns("link","set","lo","up");err!=nil{return err}
 	if err:=ns("addr","add",m.GuestVethIP+"/30","dev",m.GuestVeth);err!=nil{return err}
 	if err:=ns("link","set",m.GuestVeth,"up");err!=nil{return err}
 	if err:=ns("route","add","default","via",m.HostVethIP);err!=nil{return err}
-	if err:=run(context.Background(),"/usr/sbin/ip","netns","exec",m.NetNS,"sysctl","-w","net.ipv4.ip_forward=1");err!=nil{return err}
-	if err:=run(context.Background(),"/usr/sbin/ip","netns","exec",m.NetNS,"ip","tuntap","add","dev",m.Tap,"mode","tap","user",strconv.Itoa(m.UID));err!=nil{return err}
+	if err:=run(ctx,"/usr/sbin/ip","netns","exec",m.NetNS,"sysctl","-w","net.ipv4.ip_forward=1");err!=nil{return err}
+	if err:=run(ctx,"/usr/sbin/ip","netns","exec",m.NetNS,"ip","tuntap","add","dev",m.Tap,"mode","tap","user",strconv.Itoa(m.UID));err!=nil{return err}
 	if err:=ns("addr","add",m.GatewayIP+"/30","dev",m.Tap);err!=nil{return err}
 	if err:=ns("link","set",m.Tap,"up");err!=nil{return err}
-	if err:=os.WriteFile("/proc/sys/net/ipv4/ip_forward",[]byte("1"),0644);err!=nil{return err}
+	// Host-wide IPv4 forwarding is configured by the host administrator. Preflight\n\t// requires it; an individual VM must never mutate this global sysctl.
 	allow:=make([]string,0,len(cidrs));for _,raw:=range cidrs{if e:=validateEgressCIDR(raw);e!=nil{return e};allow=append(allow,raw)}
 	var host strings.Builder
 	host.WriteString("table inet "+m.PolicyTable+" { chain input { type filter hook input priority -300; policy accept; iifname \""+m.HostVeth+"\" drop; } chain forward { type filter hook forward priority -300; policy accept; ")
@@ -344,22 +402,22 @@ func (r *LinuxRuntime) setupNetwork(m runtimeMeta,cidrs []string)error{
 	for _,ip:=range r.cfg.DNSResolvers{host.WriteString("iifname \""+m.HostVeth+"\" ip daddr "+ip+" udp dport 53 accept; iifname \""+m.HostVeth+"\" ip daddr "+ip+" tcp dport 53 accept; ")}
 	host.WriteString("iifname \""+m.HostVeth+"\" drop; oifname \""+m.HostVeth+"\" ct state established,related accept; } }\n")
 	host.WriteString("table ip "+m.NATTable+" { chain postrouting { type nat hook postrouting priority srcnat; policy accept; ip saddr "+m.NetworkCIDR+" masquerade; } }\n")
-	if err:=runInput(context.Background(),"/usr/sbin/nft",[]byte(host.String()),"-f","-");err!=nil{return err}
+	if err:=runInput(ctx,"/usr/sbin/nft",[]byte(host.String()),"-f","-");err!=nil{return err}
 	var inside strings.Builder
 	inside.WriteString("table inet forgeos_guest { chain input { type filter hook input priority -300; policy accept; iifname \""+m.Tap+"\" drop; } chain forward { type filter hook forward priority -300; policy drop; ")
 	for _,cidr:=range allow{inside.WriteString("iifname \""+m.Tap+"\" oifname \""+m.GuestVeth+"\" ip daddr "+cidr+" tcp dport 443 accept; ")}
 	for _,ip:=range r.cfg.DNSResolvers{inside.WriteString("iifname \""+m.Tap+"\" oifname \""+m.GuestVeth+"\" ip daddr "+ip+" udp dport 53 accept; iifname \""+m.Tap+"\" oifname \""+m.GuestVeth+"\" ip daddr "+ip+" tcp dport 53 accept; ")}
 	inside.WriteString("iifname \""+m.Tap+"\" drop; oifname \""+m.Tap+"\" ct state established,related accept; } }\n")
-	return runInput(context.Background(),"/usr/sbin/ip",[]byte(inside.String()),"netns","exec",m.NetNS,"nft","-f","-")
+	return runInput(ctx,"/usr/sbin/ip",[]byte(inside.String()),"netns","exec",m.NetNS,"nft","-f","-")
 }
 
-func (r *LinuxRuntime) launchFirecracker(m runtimeMeta,req ProvisionRequest,kernel string)error{
+func (r *LinuxRuntime) launchFirecracker(ctx context.Context,m runtimeMeta,req ProvisionRequest,kernel string)error{
 	kernelTarget:=filepath.Join(m.RootDir,"boot/vmlinux")
 	src,err:=os.Open(kernel);if err!=nil{return err};defer src.Close()
 	dst,err:=os.OpenFile(kernelTarget,os.O_CREATE|os.O_EXCL|os.O_WRONLY,0500);if err!=nil{return err}
-	_,e:=io.Copy(dst,src);ce:=dst.Close();if e!=nil{return e};if ce!=nil{return ce}
+	_,e:=copyWithContext(ctx,dst,src);ce:=dst.Close();if e!=nil{return e};if ce!=nil{return ce}
 	if err:=os.Chown(kernelTarget,m.UID,m.GID);err!=nil{return err}
-	if err:=run(context.Background(),"/usr/bin/setfacl","-m","u:"+strconv.Itoa(m.UID)+":rw","/dev/kvm");err!=nil{return err}
+	if err:=run(ctx,"/usr/bin/setfacl","-m","u:"+strconv.Itoa(m.UID)+":rw","/dev/kvm");err!=nil{return err}
 	apiSocket:=filepath.Join(m.RootDir,"run/firecracker.socket")
 	args:=[]string{"--id",m.ID,"--exec-file",r.cfg.FirecrackerPath,"--uid",strconv.Itoa(m.UID),"--gid",strconv.Itoa(m.GID),"--chroot-base-dir",r.cfg.ChrootBase,"--cgroup-version","2","--parent-cgroup",filepath.Join(r.cfg.CgroupParent,m.ID),"--netns","/run/netns/"+m.NetNS,"--resource-limit","no-file=4096","--resource-limit","fsize="+strconv.FormatInt(int64(req.Resources.DiskGiB)*1024*1024*1024,10),"--new-pid-ns","--","--api-sock","/run/firecracker.socket"}
 	cmd:=exec.Command(r.cfg.JailerPath,args...)
@@ -367,7 +425,7 @@ func (r *LinuxRuntime) launchFirecracker(m runtimeMeta,req ProvisionRequest,kern
 	cmd.Stdout=io.Discard;cmd.Stderr=io.Discard
 	if err:=cmd.Start();err!=nil{return fmt.Errorf("start Firecracker jailer: %w",err)}
 	go func(){_ = cmd.Wait()}()
-	if err:=waitForSocket(apiSocket,10*time.Second);err!=nil{_ = cmd.Process.Kill();return err}
+	if err:=waitForSocketContext(ctx,apiSocket,10*time.Second);err!=nil{_ = cmd.Process.Kill();return err}
 	api:=newUnixAPI(apiSocket)
 	machine:=map[string]any{"vcpu_count":req.Resources.CPUCores,"mem_size_mib":req.Resources.MemoryMiB,"smt":false}
 	boot:=map[string]any{"kernel_image_path":"/boot/vmlinux","boot_args":fmt.Sprintf("reboot=k panic=1 pci=off 8250.nr_uarts=0 loglevel=1 ip=%s::%s:255.255.255.252::eth0:off",m.GuestIP,m.GatewayIP)}
@@ -375,12 +433,12 @@ func (r *LinuxRuntime) launchFirecracker(m runtimeMeta,req ProvisionRequest,kern
 	network:=map[string]any{"iface_id":"eth0","guest_mac":guestMAC(m.ID),"host_dev_name":m.Tap}
 	vsock:=map[string]any{"guest_cid":3,"uds_path":"/run/forgeos-vsock.sock"}
 	workspace:=map[string]any{"drive_id":"workspace","path_on_host":"/var/lib/forgeos/workspace.ext4","is_root_device":false,"is_read_only":false}
-	for path,value:=range map[string]any{"/machine-config":machine,"/boot-source":boot,"/drives/rootfs":drive,"/drives/workspace":workspace,"/network-interfaces/eth0":network,"/vsock":vsock}{if err:=api.Put(path,value);err!=nil{_ = cmd.Process.Kill();return fmt.Errorf("configure Firecracker %s: %w",path,err)}}
-	if err:=api.Put("/actions",map[string]any{"action_type":"InstanceStart"});err!=nil{_ = cmd.Process.Kill();return err}
+	for path,value:=range map[string]any{"/machine-config":machine,"/boot-source":boot,"/drives/rootfs":drive,"/drives/workspace":workspace,"/network-interfaces/eth0":network,"/vsock":vsock}{if err:=api.PutContext(ctx,path,value);err!=nil{_ = cmd.Process.Kill();return fmt.Errorf("configure Firecracker %s: %w",path,err)}}
+	if err:=api.PutContext(ctx,"/actions",map[string]any{"action_type":"InstanceStart"});err!=nil{_ = cmd.Process.Kill();return err}
 	return nil
 }
 
-func (r *LinuxRuntime) sendBootstrap(m runtimeMeta,req ProvisionRequest)error{
+func (r *LinuxRuntime) sendBootstrap(ctx context.Context,m runtimeMeta,req ProvisionRequest)error{
 	nonce,nonceErr:=randomUUID();if nonceErr!=nil{return nonceErr};issued:=time.Now().UTC();workerID:=req.WorkerID;if workerID==""{workerID=r.cfg.WorkerID};if !workerPattern.MatchString(workerID){return errors.New("invalid guest worker identity")};payload:=map[string]any{"schemaVersion":1,"jobId":req.JobID,"attempt":req.Attempt,"workerId":workerID,"architecture":req.Architecture,"imageDigest":req.ImageDigest,"resources":req.Resources,"apiBaseUrl":r.cfg.BootstrapAPIBaseURL,"bootstrapCredential":req.BootstrapCredential,"nonce":nonce,"issuedAt":issued,"expiresAt":issued.Add(180*time.Second)}
 	// The guest verifies the Ed25519 signature using the pinned host key embedded in its immutable image.
 	sig,err:=r.SignBootstrap(payload);if err!=nil{return err}
@@ -389,20 +447,22 @@ func (r *LinuxRuntime) sendBootstrap(m runtimeMeta,req ProvisionRequest)error{
 	if len(data)>64*1024{return errors.New("bootstrap envelope too large")}
 	deadline:=time.Now().Add(60*time.Second)
 	for time.Now().Before(deadline){
-		conn,err:=net.DialTimeout("unix",filepath.Join(m.RootDir,"run/forgeos-vsock.sock"),2*time.Second)
+		if err:=ctx.Err();err!=nil{return fmt.Errorf("guest bootstrap cancelled: %w",err)}
+		dialer:=net.Dialer{Timeout:2*time.Second};conn,err:=dialer.DialContext(ctx,"unix",filepath.Join(m.RootDir,"run/forgeos-vsock.sock"))
 		if err==nil{
 			_ = conn.SetDeadline(time.Now().Add(5*time.Second))
 			if _,err=fmt.Fprintf(conn,"CONNECT %d\n",r.cfg.VsockPort);err==nil{
 				line,readErr:=bufio.NewReader(conn).ReadString('\n')
-				if readErr!=nil||!strings.HasPrefix(line,"OK"){_ = conn.Close();time.Sleep(250*time.Millisecond);continue}
+				if readErr!=nil||!strings.HasPrefix(line,"OK"){_ = conn.Close();select{case <-ctx.Done():return fmt.Errorf("guest bootstrap cancelled: %w",ctx.Err());case <-time.After(250*time.Millisecond):};continue}
 				var hdr [4]byte;hdr[0]=byte(len(data)>>24);hdr[1]=byte(len(data)>>16);hdr[2]=byte(len(data)>>8);hdr[3]=byte(len(data))
 				_,err=io.Copy(conn,bytes.NewReader(append(hdr[:],data...)))
 			}
 			if err==nil{_ = conn.SetReadDeadline(time.Now().Add(5*time.Second));ack,ackErr:=bufio.NewReader(conn).ReadString('\n');if ackErr==nil&&ack=="BOOTSTRAP_REDEEMED\n"{_ = conn.Close();return nil};err=errors.New("guest did not confirm bootstrap redemption")}
 			_ = conn.Close()
 		}
-		time.Sleep(250*time.Millisecond)
+		select{case <-ctx.Done():return fmt.Errorf("guest bootstrap cancelled: %w",ctx.Err());case <-time.After(250*time.Millisecond):}
 	}
+	if err:=ctx.Err();err!=nil{return fmt.Errorf("guest bootstrap deadline exceeded: %w",err)}
 	return errors.New("guest vsock bootstrap endpoint did not become ready")
 }
 
@@ -414,16 +474,49 @@ func (r *LinuxRuntime) firecrackerState(m runtimeMeta)(string,error){
 	return out.State,err
 }
 
-func killRemainingCgroupProcesses(cgroupProcs string)error{
-	remaining,err:=os.ReadFile(cgroupProcs);if err!=nil{return fmt.Errorf("read Firecracker cgroup after kill: %w",err)}
-	if len(bytes.TrimSpace(remaining))==0{return nil}
-	for _,raw:=range strings.Fields(string(remaining)){pid,_:=strconv.Atoi(raw);if pid>1{_ = syscall.Kill(pid,syscall.SIGKILL)}}
-	deadline:=time.Now().Add(5*time.Second)
-	for time.Now().Before(deadline){remaining,err=os.ReadFile(cgroupProcs);if err!=nil{return fmt.Errorf("recheck Firecracker cgroup after kill: %w",err)};if len(bytes.TrimSpace(remaining))==0{return nil};time.Sleep(50*time.Millisecond)}
-	return errors.New("Firecracker processes remain; refusing to detach their resources")
+func killRemainingCgroupProcesses(ctx context.Context, cgroupProcs string) error {
+	remaining, err := os.ReadFile(cgroupProcs)
+	if err != nil {
+		return fmt.Errorf("read Firecracker cgroup after kill: %w", err)
+	}
+	if len(bytes.TrimSpace(remaining)) == 0 {
+		return nil
+	}
+	for _, raw := range strings.Fields(string(remaining)) {
+		pid, parseErr := strconv.Atoi(raw)
+		if parseErr != nil || pid <= 1 {
+			return fmt.Errorf("invalid PID %q in Firecracker cgroup", raw)
+		}
+		if killErr := syscall.Kill(pid, syscall.SIGKILL); killErr != nil && !errors.Is(killErr, syscall.ESRCH) {
+			return fmt.Errorf("kill remaining Firecracker process %d: %w", pid, killErr)
+		}
+	}
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		remaining, err = os.ReadFile(cgroupProcs)
+		if err != nil {
+			return fmt.Errorf("recheck Firecracker cgroup after kill: %w", err)
+		}
+		if len(bytes.TrimSpace(remaining)) == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("timed out waiting for Firecracker cgroup teardown: %w", ctx.Err())
+		case <-deadline.C:
+			return errors.New("Firecracker processes remain; refusing to detach their resources")
+		case <-ticker.C:
+		}
+	}
 }
 
-func (r *LinuxRuntime) cleanup(m runtimeMeta)error{
+func (r *LinuxRuntime) cleanup(m runtimeMeta) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	if err := ctx.Err(); err != nil { return err }
 	cgroupProcs:=filepath.Join(m.CgroupPath,"cgroup.procs")
 	targetPIDs:=map[int]bool{};if m.FirecrackerPID>1{targetPIDs[m.FirecrackerPID]=true};if m.FirecrackerPID==0{if raw,e:=os.ReadFile(filepath.Join(m.RootDir,"firecracker.pid"));e==nil{if pid,e:=strconv.Atoi(strings.TrimSpace(string(raw)));e==nil&&pid>1&&r.processMatchesInstance(m,pid){targetPIDs[pid]=true;m.FirecrackerPID=pid}}};if b,e:=os.ReadFile(cgroupProcs);e==nil{for _,raw:=range strings.Fields(string(b)){pid,_:=strconv.Atoi(raw);if pid>1{targetPIDs[pid]=true}}}
 	if _,e:=os.Stat(cgroupProcs);e==nil{
@@ -431,41 +524,123 @@ func (r *LinuxRuntime) cleanup(m runtimeMeta)error{
 			b,_:=os.ReadFile(cgroupProcs);for _,line:=range strings.Fields(string(b)){pid,_:=strconv.Atoi(line);if pid>1{_ = syscall.Kill(pid,syscall.SIGKILL)}}
 		}
 		deadline:=time.Now().Add(15*time.Second)
-		for time.Now().Before(deadline){b,e:=os.ReadFile(cgroupProcs);if e!=nil||len(bytes.TrimSpace(b))==0{break};time.Sleep(100*time.Millisecond)}
-		if cleanupErr:=killRemainingCgroupProcesses(cgroupProcs);cleanupErr!=nil{return cleanupErr}
+		if ctxDeadline,ok:=ctx.Deadline();ok&&ctxDeadline.Before(deadline){deadline=ctxDeadline}
+		for time.Now().Before(deadline){
+			b,e:=os.ReadFile(cgroupProcs);if e!=nil||len(bytes.TrimSpace(b))==0{break}
+			select{case <-ctx.Done():return fmt.Errorf("VM cgroup termination deadline exceeded: %w",ctx.Err());case <-time.After(100*time.Millisecond):}
+		}
+		if cleanupErr:=killRemainingCgroupProcesses(ctx, cgroupProcs);cleanupErr!=nil{return cleanupErr}
 	}
 	if m.FirecrackerPID>1&&r.processMatchesInstance(m,m.FirecrackerPID){
 		_ = syscall.Kill(m.FirecrackerPID,syscall.SIGKILL)
-		deadline:=time.Now().Add(5*time.Second);for time.Now().Before(deadline)&&r.processMatchesInstance(m,m.FirecrackerPID){time.Sleep(50*time.Millisecond)}
+		deadline:=time.Now().Add(5*time.Second)
+		if ctxDeadline,ok:=ctx.Deadline();ok&&ctxDeadline.Before(deadline){deadline=ctxDeadline}
+		for time.Now().Before(deadline)&&r.processMatchesInstance(m,m.FirecrackerPID){
+			select{case <-ctx.Done():return fmt.Errorf("Firecracker process teardown deadline exceeded: %w",ctx.Err());case <-time.After(50*time.Millisecond):}
+		}
 		if r.processMatchesInstance(m,m.FirecrackerPID){return errors.New("Firecracker VMM remains alive after teardown signal")}
 	}
-	if err:=killKvmPitThreadsForCgroup(targetPIDs);err!=nil{return err}
-	if exists,e:=nftTableExists("inet",m.PolicyTable);e!=nil{return e}else if exists{if e=run(context.Background(),"/usr/sbin/nft","delete","table","inet",m.PolicyTable);e!=nil{return fmt.Errorf("remove VM egress filter: %w",e)}}
-	if exists,e:=nftTableExists("ip",m.NATTable);e!=nil{return e}else if exists{if e=run(context.Background(),"/usr/sbin/nft","delete","table","ip",m.NATTable);e!=nil{return fmt.Errorf("remove VM NAT rules: %w",e)}}
-	if exists,e:=nftTableExists("inet",m.PolicyTable);e!=nil{return e}else if exists{return errors.New("VM egress filter remains after teardown")}
-	if exists,e:=nftTableExists("ip",m.NATTable);e!=nil{return e}else if exists{return errors.New("VM NAT rules remain after teardown")}
-	if exists,e:=ipLinkExists(m.HostVeth);e!=nil{return e}else if exists{if e=run(context.Background(),"/usr/sbin/ip","link","delete",m.HostVeth);e!=nil{return fmt.Errorf("remove VM host veth: %w",e)}}
-	mounted,e:=isMountPoint(m.JailDir);if e!=nil{return e};if mounted{if e=run(context.Background(),"/usr/bin/umount",m.JailDir);e!=nil{return fmt.Errorf("unmount encrypted VM storage: %w",e)}}
+	if err:=killKvmPitThreadsForCgroup(ctx, targetPIDs);err!=nil{return err}
+	if exists,e:=nftTableExistsContext(ctx,"inet",m.PolicyTable);e!=nil{return e}else if exists{if e=run(ctx,"/usr/sbin/nft","delete","table","inet",m.PolicyTable);e!=nil{return fmt.Errorf("remove VM egress filter: %w",e)}}
+	if exists,e:=nftTableExistsContext(ctx,"ip",m.NATTable);e!=nil{return e}else if exists{if e=run(ctx,"/usr/sbin/nft","delete","table","ip",m.NATTable);e!=nil{return fmt.Errorf("remove VM NAT rules: %w",e)}}
+	if exists,e:=nftTableExistsContext(ctx,"inet",m.PolicyTable);e!=nil{return e}else if exists{return errors.New("VM egress filter remains after teardown")}
+	if exists,e:=nftTableExistsContext(ctx,"ip",m.NATTable);e!=nil{return e}else if exists{return errors.New("VM NAT rules remain after teardown")}
+	if exists,e:=ipLinkExistsContext(ctx,m.HostVeth);e!=nil{return e}else if exists{if e=run(ctx,"/usr/sbin/ip","link","delete",m.HostVeth);e!=nil{return fmt.Errorf("remove VM host veth: %w",e)}}
+	if err:=ctx.Err();err!=nil{return fmt.Errorf("VM teardown deadline exceeded before storage cleanup: %w",err)}
+	mounted,e:=isMountPoint(m.JailDir);if e!=nil{return e};if mounted{if e=run(ctx,"/usr/bin/umount",m.JailDir);e!=nil{return fmt.Errorf("unmount encrypted VM storage: %w",e)}}
 	mounted,e=isMountPoint(m.JailDir);if e!=nil{return e};if mounted{return errors.New("encrypted VM storage remains mounted after teardown")}
-	if _,e:=os.Stat(filepath.Join("/dev/mapper",m.Mapper));e==nil{if e=run(context.Background(),"/usr/sbin/cryptsetup","close",m.Mapper);e!=nil{return fmt.Errorf("close encrypted VM storage: %w",e)}}
-	if _,e:=os.Stat(filepath.Join("/dev/mapper",m.Mapper));e==nil{return errors.New("encrypted VM mapping remains after teardown")}
-	if _,e:=os.Stat(m.CgroupPath);e==nil{if e=os.Remove(m.CgroupPath);e!=nil{return fmt.Errorf("remove VM cgroup: %w",e)}}
-	if _,e:=os.Stat(m.CgroupPath);e==nil{return errors.New("VM cgroup remains after teardown")}
-	acl,aclErr:=runOutput("/usr/bin/getfacl","-cp","/dev/kvm");if aclErr!=nil{return fmt.Errorf("inspect KVM device ACL: %w",aclErr)}
+	mapperPath := filepath.Join("/dev/mapper", m.Mapper)
+	mapperExists, err := pathExists(mapperPath)
+	if err != nil {
+		return fmt.Errorf("inspect encrypted VM mapping: %w", err)
+	}
+	if mapperExists {
+		if err := run(ctx, "/usr/sbin/cryptsetup", "close", m.Mapper); err != nil {
+			return fmt.Errorf("close encrypted VM storage: %w", err)
+		}
+	}
+	mapperExists, err = pathExists(mapperPath)
+	if err != nil {
+		return fmt.Errorf("verify encrypted VM mapping removal: %w", err)
+	}
+	if mapperExists {
+		return errors.New("encrypted VM mapping remains after teardown")
+	}
+	cgroupExists, err := pathExists(m.CgroupPath)
+	if err != nil {
+		return fmt.Errorf("inspect VM cgroup: %w", err)
+	}
+	if cgroupExists {
+		if err := os.Remove(m.CgroupPath); err != nil {
+			return fmt.Errorf("remove VM cgroup: %w", err)
+		}
+	}
+	cgroupExists, err = pathExists(m.CgroupPath)
+	if err != nil {
+		return fmt.Errorf("verify VM cgroup removal: %w", err)
+	}
+	if cgroupExists {
+		return errors.New("VM cgroup remains after teardown")
+	}
+	acl,aclErr:=runOutputContext(ctx,"/usr/bin/getfacl","-cp","/dev/kvm");if aclErr!=nil{return fmt.Errorf("inspect KVM device ACL: %w",aclErr)}
 	entry:="user:"+strconv.Itoa(m.UID)+":"
-	if strings.Contains(string(acl),entry){if e=run(context.Background(),"/usr/bin/setfacl","-x","u:"+strconv.Itoa(m.UID),"/dev/kvm");e!=nil{return fmt.Errorf("remove KVM device ACL: %w",e)};acl,aclErr=runOutput("/usr/bin/getfacl","-cp","/dev/kvm");if aclErr!=nil||strings.Contains(string(acl),entry){return errors.New("per-VM KVM device ACL remains after teardown")}}
-	if _,e:=os.Stat(filepath.Join("/run/netns",m.NetNS));e==nil{if e=run(context.Background(),"/usr/sbin/ip","netns","delete",m.NetNS);e!=nil{return fmt.Errorf("remove VM network namespace: %w",e)}}
-	if _,e:=os.Stat(filepath.Join("/run/netns",m.NetNS));e==nil{return errors.New("VM network namespace remains after teardown")}
-	if exists,e:=ipLinkExists(m.HostVeth);e!=nil{return e}else if exists{return errors.New("VM host network interface remains after teardown")}
+	if strings.Contains(string(acl),entry){if e=run(ctx,"/usr/bin/setfacl","-x","u:"+strconv.Itoa(m.UID),"/dev/kvm");e!=nil{return fmt.Errorf("remove KVM device ACL: %w",e)};acl,aclErr=runOutputContext(ctx,"/usr/bin/getfacl","-cp","/dev/kvm");if aclErr!=nil||strings.Contains(string(acl),entry){return errors.New("per-VM KVM device ACL remains after teardown")}}
+	netnsPath := filepath.Join("/run/netns", m.NetNS)
+	netnsExists, err := pathExists(netnsPath)
+	if err != nil {
+		return fmt.Errorf("inspect VM network namespace: %w", err)
+	}
+	if netnsExists {
+		if err := run(ctx, "/usr/sbin/ip", "netns", "delete", m.NetNS); err != nil {
+			return fmt.Errorf("remove VM network namespace: %w", err)
+		}
+	}
+	netnsExists, err = pathExists(netnsPath)
+	if err != nil {
+		return fmt.Errorf("verify VM network namespace removal: %w", err)
+	}
+	if netnsExists {
+		return errors.New("VM network namespace remains after teardown")
+	}
+	if exists,e:=ipLinkExistsContext(ctx,m.HostVeth);e!=nil{return e}else if exists{return errors.New("VM host network interface remains after teardown")}
 	if mounted,e:=isMountPoint(m.JailDir);e!=nil{return e}else if mounted{return errors.New("encrypted VM storage remains mounted after teardown")}
-	if _,e:=os.Stat(m.JailDir);e==nil{if e=os.RemoveAll(m.JailDir);e!=nil{return e}}
-	statePath:=filepath.Join(r.cfg.StateDir,m.ID);if err:=os.RemoveAll(statePath);err!=nil{return err};if _,err:=os.Stat(statePath);!os.IsNotExist(err){return errors.New("ephemeral VM state remains after teardown")}
+	jailExists, err := pathExists(m.JailDir)
+	if err != nil {
+		return fmt.Errorf("inspect encrypted VM jail directory: %w", err)
+	}
+	if jailExists {
+		if err := os.RemoveAll(m.JailDir); err != nil {
+			return fmt.Errorf("remove encrypted VM jail directory: %w", err)
+		}
+	}
+	jailExists, err = pathExists(m.JailDir)
+	if err != nil {
+		return fmt.Errorf("verify encrypted VM jail removal: %w", err)
+	}
+	if jailExists {
+		return errors.New("encrypted VM jail directory remains after teardown")
+	}
+	statePath := filepath.Join(r.cfg.StateDir, m.ID)
+	if err := os.RemoveAll(statePath); err != nil {
+		return err
+	}
+	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+		return errors.New("ephemeral VM state remains after teardown")
+	}
 	delete(r.evidence,m.ID);delete(r.terminating,m.ID);delete(r.verifiedAt,m.ID)
 	return nil
 }
 func (r *LinuxRuntime) terminateAllForHostDrift(cause error)error{
-	entries,_:=os.ReadDir(r.cfg.StateDir);var errs []error
-	for _,entry:=range entries{if !entry.IsDir()||!instancePattern.MatchString(entry.Name()){continue};if m,e:=r.readMeta(entry.Name());e==nil{m.Phase="terminating";r.terminating[m.ID]=true;_ = r.writeMeta(m);if e=r.cleanup(m);e!=nil{errs=append(errs,e)}}}
+	entries,readErr:=os.ReadDir(r.cfg.StateDir);var errs []error
+	if readErr!=nil{return errors.Join(cause,fmt.Errorf("enumerate VM state during host drift: %w",readErr))}
+	for _,entry:=range entries{
+		if !entry.IsDir()||!instancePattern.MatchString(entry.Name()){continue}
+		m,e:=r.readMeta(entry.Name())
+		if e!=nil{errs=append(errs,fmt.Errorf("host drift: cannot safely recover VM %s without valid metadata: %w",entry.Name(),e));continue}
+		m.Phase="terminating";r.terminating[m.ID]=true
+		if e=r.writeMeta(m);e!=nil{errs=append(errs,fmt.Errorf("persist host-drift teardown intent for %s: %w",m.ID,e));continue}
+		if e=r.cleanup(m);e!=nil{errs=append(errs,fmt.Errorf("teardown VM %s after host drift: %w",m.ID,e))}
+	}
 	return errors.Join(append([]error{cause},errs...)...)
 }
 func (r *LinuxRuntime) verifyCgroupLimits(m runtimeMeta)error{
@@ -522,7 +697,12 @@ func verifyNetworkPools()error{
 	return nil
 }
 
+func validateHostIPv4Forwarding(value string)error{
+	if strings.TrimSpace(value)!="1"{return errors.New("host IPv4 forwarding must be enabled by the host administrator before ForgeOS can provision VMs")}
+	return nil
+}
 func verifyHostHardening()error{
+	forwarding,err:=os.ReadFile("/proc/sys/net/ipv4/ip_forward");if err!=nil{return fmt.Errorf("inspect host IPv4 forwarding: %w",err)};if err:=validateHostIPv4Forwarding(string(forwarding));err!=nil{return err}
 	swaps,err:=os.ReadFile("/proc/swaps");if err!=nil{return err};if len(strings.Fields(string(swaps)))>5{return errors.New("host swap must be disabled before running untrusted microVMs")}
 	if b,err:=os.ReadFile("/sys/kernel/mm/ksm/run");err==nil&&strings.TrimSpace(string(b))!="0"{return errors.New("kernel same-page merging must be disabled")}
 	if b,err:=os.ReadFile("/sys/devices/system/cpu/smt/active");err==nil&&strings.TrimSpace(string(b))=="1"{return errors.New("simultaneous multithreading must be disabled for tenant isolation")}
@@ -554,20 +734,103 @@ func (r *LinuxRuntime) verifyFirecrackerInCgroup(m runtimeMeta)error{
 	for _,raw:=range strings.Fields(string(b)){pid,e:=strconv.Atoi(raw);if e==nil&&pid==m.FirecrackerPID&&r.processMatchesInstance(m,pid){return nil}}
 	return errors.New("Firecracker VMM is not present in its enforced cgroup")
 }
-func killKvmPitThreadsForCgroup(targets map[int]bool)error{
-	entries,err:=os.ReadDir("/proc");if err!=nil{return err}
+func killKvmPitThreadsForCgroup(ctx context.Context, targets map[int]bool) error {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return err
+	}
 	var killed []int
-	for _,entry:=range entries{threadPID,e:=strconv.Atoi(entry.Name());if e!=nil{continue};comm,e:=os.ReadFile(filepath.Join("/proc",entry.Name(),"comm"));if e!=nil{continue};name:=strings.TrimSpace(string(comm));if !strings.HasPrefix(name,"kvm-pit/"){continue};target,e:=strconv.Atoi(strings.TrimPrefix(name,"kvm-pit/"));if e!=nil||!targets[target]{continue};if e=syscall.Kill(threadPID,syscall.SIGKILL);e==nil{killed=append(killed,threadPID)}else if !errors.Is(e,syscall.ESRCH){return fmt.Errorf("terminate KVM PIT thread %d: %w",threadPID,e)}}
-	deadline:=time.Now().Add(2*time.Second);for time.Now().Before(deadline){alive:=false;for _,pid:=range killed{if _,e:=os.Stat(filepath.Join("/proc",strconv.Itoa(pid)));e==nil{alive=true;break}};if !alive{return nil};time.Sleep(50*time.Millisecond)}
-	for _,pid:=range killed{if _,e:=os.Stat(filepath.Join("/proc",strconv.Itoa(pid)));e==nil{return fmt.Errorf("KVM PIT thread %d remains after termination",pid)}}
-	return nil
+	for _, entry := range entries {
+		threadPID, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		comm, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "comm"))
+		if err != nil {
+			continue
+		}
+		name := strings.TrimSpace(string(comm))
+		if !strings.HasPrefix(name, "kvm-pit/") {
+			continue
+		}
+		target, err := strconv.Atoi(strings.TrimPrefix(name, "kvm-pit/"))
+		if err != nil || !targets[target] {
+			continue
+		}
+		if err := syscall.Kill(threadPID, syscall.SIGKILL); err == nil {
+			killed = append(killed, threadPID)
+		} else if !errors.Is(err, syscall.ESRCH) {
+			return fmt.Errorf("terminate KVM PIT thread %d: %w", threadPID, err)
+		}
+	}
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		alive := false
+		for _, pid := range killed {
+			if _, err := os.Stat(filepath.Join("/proc", strconv.Itoa(pid))); err == nil {
+				alive = true
+				break
+			}
+		}
+		if !alive {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("KVM PIT thread teardown deadline exceeded: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }
 
-func nftTableExists(family,table string)(bool,error){ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second);defer cancel();cmd:=exec.CommandContext(ctx,"/usr/sbin/nft","list","table",family,table);cmd.Env=[]string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin","LANG=C","LC_ALL=C"};out,err:=cmd.CombinedOutput();if err==nil{return true,nil};if _,ok:=err.(*exec.ExitError);ok&&strings.Contains(string(out),"No such file or directory"){return false,nil};return false,fmt.Errorf("inspect nftables table %s/%s: %w: %s",family,table,err,strings.TrimSpace(string(out)))}
-func ipLinkExists(name string)(bool,error){ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second);defer cancel();cmd:=exec.CommandContext(ctx,"/usr/sbin/ip","link","show","dev",name);cmd.Env=[]string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin","LANG=C","LC_ALL=C"};out,err:=cmd.CombinedOutput();if err==nil{return true,nil};if _,ok:=err.(*exec.ExitError);ok&&strings.Contains(string(out),"does not exist"){return false,nil};return false,fmt.Errorf("inspect interface %s: %w: %s",name,err,strings.TrimSpace(string(out)))}
+func nftTableExists(family, table string) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return nftTableExistsContext(ctx, family, table)
+}
+func nftTableExistsContext(ctx context.Context, family, table string) (bool, error) {
+	cmd := exec.CommandContext(ctx, "/usr/sbin/nft", "list", "table", family, table)
+	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
+	out, err := cmd.CombinedOutput()
+	if err == nil { return true, nil }
+	if _, ok := err.(*exec.ExitError); ok && strings.Contains(string(out), "No such file or directory") { return false, nil }
+	return false, fmt.Errorf("inspect nftables table %s/%s: %w: %s", family, table, err, strings.TrimSpace(string(out)))
+}
+func ipLinkExists(name string) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return ipLinkExistsContext(ctx, name)
+}
+func ipLinkExistsContext(ctx context.Context, name string) (bool, error) {
+	cmd := exec.CommandContext(ctx, "/usr/sbin/ip", "link", "show", "dev", name)
+	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
+	out, err := cmd.CombinedOutput()
+	if err == nil { return true, nil }
+	if _, ok := err.(*exec.ExitError); ok && strings.Contains(string(out), "does not exist") { return false, nil }
+	return false, fmt.Errorf("inspect interface %s: %w: %s", name, err, strings.TrimSpace(string(out)))
+}
 
 func isMountPoint(path string)(bool,error){b,e:=os.ReadFile("/proc/self/mountinfo");if e!=nil{return false,e};clean:=filepath.Clean(path);for _,line:=range strings.Split(string(b),"\n"){f:=strings.Fields(line);if len(f)>4&&f[4]==clean{return true,nil}};return false,nil}
-func (r *LinuxRuntime) Recover()error{r.mu.Lock();defer r.mu.Unlock();entries,e:=os.ReadDir(r.cfg.StateDir);if os.IsNotExist(e){return nil};if e!=nil{return e};var errs []error;for _,entry:=range entries{if !entry.IsDir()||!instancePattern.MatchString(entry.Name()){continue};m,e:=r.readMeta(entry.Name());if os.IsNotExist(e){_ = os.RemoveAll(filepath.Join(r.cfg.StateDir,entry.Name()));continue};if e!=nil{errs=append(errs,e);continue};if e=r.cleanup(m);e!=nil{errs=append(errs,e)}};if len(errs)>0{return errors.Join(errs...)};return nil}
+func (r *LinuxRuntime) Recover()error{
+	r.mu.Lock();defer r.mu.Unlock()
+	entries,err:=os.ReadDir(r.cfg.StateDir);if os.IsNotExist(err){return nil};if err!=nil{return err}
+	var errs []error
+	for _,entry:=range entries{
+		if !entry.IsDir()||!instancePattern.MatchString(entry.Name()){continue}
+		m,readErr:=r.readMeta(entry.Name())
+		if os.IsNotExist(readErr){
+			errs=append(errs,fmt.Errorf("instance %s has state but no recovery metadata; refusing to discard potentially live VM resources",entry.Name()))
+			continue
+		}
+		if readErr!=nil{errs=append(errs,fmt.Errorf("read recovery metadata for %s: %w",entry.Name(),readErr));continue}
+		m.Phase="terminating";r.terminating[m.ID]=true
+		if writeErr:=r.writeMeta(m);writeErr!=nil{errs=append(errs,fmt.Errorf("persist recovery intent for %s: %w",m.ID,writeErr));continue}
+		if cleanupErr:=r.cleanup(m);cleanupErr!=nil{errs=append(errs,fmt.Errorf("recover VM %s: %w",m.ID,cleanupErr))}
+	}
+	if len(errs)>0{return errors.Join(errs...)}
+	return nil
+}
 func (r *LinuxRuntime) SweepExpired()error{
 	r.mu.Lock();defer r.mu.Unlock()
 	entries,e:=os.ReadDir(r.cfg.StateDir);if os.IsNotExist(e){return nil};if e!=nil{return e}
@@ -578,30 +841,120 @@ func (r *LinuxRuntime) SweepExpired()error{
 	var errs []error
 	for _,entry:=range entries{
 		if !entry.IsDir()||!instancePattern.MatchString(entry.Name()){continue}
-		m,e:=r.readMeta(entry.Name());if os.IsNotExist(e){_ = os.RemoveAll(filepath.Join(r.cfg.StateDir,entry.Name()));continue};if e!=nil{errs=append(errs,e);continue}
+		m,e:=r.readMeta(entry.Name());if os.IsNotExist(e){errs=append(errs,fmt.Errorf("instance %s has state but no recovery metadata; refusing to discard potentially live VM resources",entry.Name()));continue};if e!=nil{errs=append(errs,fmt.Errorf("read runtime metadata for %s: %w",entry.Name(),e));continue}
 		if m.Phase=="running"&&!r.terminating[m.ID]&&!time.Now().After(m.Deadline){
 			if time.Since(r.verifiedAt[m.ID])>=5*time.Second{
 				verifyErr:=r.verifyFirecrackerInCgroup(m);if verifyErr==nil{verifyErr=r.verifyCgroupLimits(m)};if verifyErr==nil{verifyErr=r.verifyNetworkIsolation(m)}
-				if verifyErr!=nil{m.Phase="terminating";r.terminating[m.ID]=true;_ = r.writeMeta(m);if e=r.cleanup(m);e!=nil{errs=append(errs,e)};errs=append(errs,fmt.Errorf("VM %s isolation drift: %w",m.ID,verifyErr));continue}
+				if verifyErr!=nil{m.Phase="terminating";r.terminating[m.ID]=true;if e=r.writeMeta(m);e!=nil{errs=append(errs,fmt.Errorf("persist isolation-drift teardown intent for %s: %w",m.ID,e))}else if e=r.cleanup(m);e!=nil{errs=append(errs,fmt.Errorf("teardown VM %s after isolation drift: %w",m.ID,e))};errs=append(errs,fmt.Errorf("VM %s isolation drift: %w",m.ID,verifyErr));continue}
 				r.verifiedAt[m.ID]=time.Now()
 			}
 			continue
 		}
-		m.Phase="terminating";r.terminating[m.ID]=true;_ = r.writeMeta(m);if e=r.cleanup(m);e!=nil{errs=append(errs,e)}
+		m.Phase="terminating";r.terminating[m.ID]=true;if e=r.writeMeta(m);e!=nil{errs=append(errs,fmt.Errorf("persist expiry teardown intent for %s: %w",m.ID,e));continue};if e=r.cleanup(m);e!=nil{errs=append(errs,e)}
 	}
 	if len(errs)>0{return errors.Join(errs...)};return nil
 }
-func verifyImageDigest(path,digest string)error{f,e:=os.Open(path);if e!=nil{return e};defer f.Close();h:=sha256.New();if _,e=io.Copy(h,f);e!=nil{return e};if "sha256:"+hex.EncodeToString(h.Sum(nil))!=digest{return errors.New("worker image bytes do not match the requested immutable SHA-256 digest")};return nil}
-func (r *LinuxRuntime) writeMeta(m runtimeMeta)error{b,e:=json.Marshal(m);if e!=nil{return e};tmp:=filepath.Join(r.cfg.StateDir,m.ID,"runtime.json.tmp");if e=os.WriteFile(tmp,b,0600);e!=nil{return e};return os.Rename(tmp,filepath.Join(r.cfg.StateDir,m.ID,"runtime.json"))}
+func verifyImageDigest(ctx context.Context,path,digest string)error{f,e:=os.Open(path);if e!=nil{return e};defer f.Close();h:=sha256.New();if _,e=copyWithContext(ctx,h,f);e!=nil{return fmt.Errorf("verify immutable worker image digest: %w",e)};if "sha256:"+hex.EncodeToString(h.Sum(nil))!=digest{return errors.New("worker image bytes do not match the requested immutable SHA-256 digest")};return nil}
+func pathExists(path string) (bool, error) {
+	_, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (r *LinuxRuntime) writeMeta(m runtimeMeta) error {
+	if !instancePattern.MatchString(m.ID) {
+		return errors.New("invalid instance ID for runtime metadata")
+	}
+	data, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	instanceDir := filepath.Join(r.cfg.StateDir, m.ID)
+	tmp := filepath.Join(instanceDir, "runtime.json.tmp")
+	target := filepath.Join(instanceDir, "runtime.json")
+	fd, err := syscall.Open(tmp, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_TRUNC|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if err != nil {
+		return fmt.Errorf("open runtime metadata temporary file: %w", err)
+	}
+	file := os.NewFile(uintptr(fd), tmp)
+	if _, err := file.Write(data); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("write runtime metadata: %w", err)
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("sync runtime metadata: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("close runtime metadata: %w", err)
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		return fmt.Errorf("atomically replace runtime metadata: %w", err)
+	}
+	dir, err := os.Open(instanceDir)
+	if err != nil {
+		return fmt.Errorf("open runtime state directory for sync: %w", err)
+	}
+	defer dir.Close()
+	if err := dir.Sync(); err != nil {
+		return fmt.Errorf("sync runtime state directory: %w", err)
+	}
+	return nil
+}
 func (r *LinuxRuntime) readMeta(id string)(runtimeMeta,error){if !instancePattern.MatchString(id){return runtimeMeta{},errors.New("invalid instance ID")};b,e:=os.ReadFile(filepath.Join(r.cfg.StateDir,id,"runtime.json"));if e!=nil{return runtimeMeta{},e};var m runtimeMeta;e=json.Unmarshal(b,&m);return m,e}
 
-func waitForSocket(path string,d time.Duration)error{until:=time.Now().Add(d);for time.Now().Before(until){if st,e:=os.Stat(path);e==nil&&st.Mode()&os.ModeSocket!=0{return nil};time.Sleep(50*time.Millisecond)};return errors.New("Firecracker API socket did not become ready")}
+func waitForSocket(path string,d time.Duration)error{return waitForSocketContext(context.Background(),path,d)}
+func waitForSocketContext(ctx context.Context,path string,d time.Duration)error{timer:=time.NewTimer(d);defer timer.Stop();ticker:=time.NewTicker(50*time.Millisecond);defer ticker.Stop();for{if err:=ctx.Err();err!=nil{return fmt.Errorf("Firecracker API socket wait cancelled: %w",err)};if st,e:=os.Stat(path);e==nil&&st.Mode()&os.ModeSocket!=0{return nil};select{case <-ctx.Done():return fmt.Errorf("Firecracker API socket wait cancelled: %w",ctx.Err());case <-timer.C:return errors.New("Firecracker API socket did not become ready");case <-ticker.C:}}}
 type unixAPI struct{client *http.Client}
 func newUnixAPI(path string)*unixAPI{tr:=&http.Transport{DialContext:func(ctx context.Context,_,_ string)(net.Conn,error){return (&net.Dialer{Timeout:2*time.Second}).DialContext(ctx,"unix",path)}};return &unixAPI{client:&http.Client{Transport:tr,Timeout:3*time.Second}}}
-func (u *unixAPI) Put(path string,v any)error{b,e:=json.Marshal(v);if e!=nil{return e};req,e:=http.NewRequest(http.MethodPut,"http://localhost"+path,bytes.NewReader(b));if e!=nil{return e};req.Header.Set("Content-Type","application/json");resp,e:=u.client.Do(req);if e!=nil{return e};defer resp.Body.Close();if resp.StatusCode<200||resp.StatusCode>=300{body,_:=io.ReadAll(io.LimitReader(resp.Body,2048));return fmt.Errorf("Firecracker API %s returned %d: %s",path,resp.StatusCode,strings.TrimSpace(string(body)))};return nil}
+func (u *unixAPI) Put(path string,v any)error{return u.PutContext(context.Background(),path,v)}
+func (u *unixAPI) PutContext(ctx context.Context,path string,v any)error{b,e:=json.Marshal(v);if e!=nil{return e};req,e:=http.NewRequestWithContext(ctx,http.MethodPut,"http://localhost"+path,bytes.NewReader(b));if e!=nil{return e};req.Header.Set("Content-Type","application/json");resp,e:=u.client.Do(req);if e!=nil{return e};defer resp.Body.Close();if resp.StatusCode<200||resp.StatusCode>=300{body,_:=io.ReadAll(io.LimitReader(resp.Body,2048));return fmt.Errorf("Firecracker API %s returned %d: %s",path,resp.StatusCode,strings.TrimSpace(string(body)))};return nil}
 func (u *unixAPI) Get(path string,v any)error{resp,e:=u.client.Get("http://localhost"+path);if e!=nil{return e};defer resp.Body.Close();if resp.StatusCode!=200{return fmt.Errorf("Firecracker API returned %d",resp.StatusCode)};return json.NewDecoder(io.LimitReader(resp.Body,4096)).Decode(v)}
 
-func runOutput(path string,args ...string)([]byte,error){ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second);defer cancel();cmd:=exec.CommandContext(ctx,path,args...);cmd.Env=[]string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin","LANG=C","LC_ALL=C"};return cmd.Output()}
+func copyWithContext(ctx context.Context,dst io.Writer,src io.Reader)(int64,error){
+	buf:=make([]byte,128*1024)
+	var written int64
+	for{
+		if err:=ctx.Err();err!=nil{return written,err}
+		nr,readErr:=src.Read(buf)
+		if nr>0{
+			nw,writeErr:=dst.Write(buf[:nr])
+			written+=int64(nw)
+			if writeErr!=nil{return written,writeErr}
+			if nw!=nr{return written,io.ErrShortWrite}
+		}
+		if readErr!=nil{
+			if errors.Is(readErr,io.EOF){return written,nil}
+			return written,readErr
+		}
+		if nr==0{return written,io.ErrNoProgress}
+	}
+}
+
+func runOutput(path string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return runOutputContext(ctx, path, args...)
+}
+func runOutputContext(ctx context.Context, path string, args ...string) ([]byte, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+	}
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
+	out, err := cmd.Output()
+	if err != nil {
+		return out, fmt.Errorf("%s failed (%v)", filepath.Base(path), err)
+	}
+	return out, nil
+}
 func run(ctx context.Context,path string,args ...string)error{if _,ok:=ctx.Deadline();!ok{var cancel context.CancelFunc;ctx,cancel=context.WithTimeout(ctx,30*time.Second);defer cancel()};cmd:=exec.CommandContext(ctx,path,args...);cmd.Env=[]string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin","LANG=C","LC_ALL=C"};out,err:=cmd.CombinedOutput();if err!=nil{return fmt.Errorf("%s failed (%v): %s",filepath.Base(path),err,strings.TrimSpace(string(out)))};return nil}
 func runInput(ctx context.Context,path string,input []byte,args ...string)error{if _,ok:=ctx.Deadline();!ok{var cancel context.CancelFunc;ctx,cancel=context.WithTimeout(ctx,30*time.Second);defer cancel()};cmd:=exec.CommandContext(ctx,path,args...);cmd.Env=[]string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin","LANG=C","LC_ALL=C"};cmd.Stdin=bytes.NewReader(input);out,err:=cmd.CombinedOutput();if err!=nil{return fmt.Errorf("%s failed (%v): %s",filepath.Base(path),err,strings.TrimSpace(string(out)))};return nil}
 func guestMAC(id string)string{h:=sha256.Sum256([]byte(id));return fmt.Sprintf("02:fc:%02x:%02x:%02x:%02x",h[0],h[1],h[2],h[3])}

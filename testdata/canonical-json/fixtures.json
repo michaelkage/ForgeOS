@@ -1,0 +1,68 @@
+[
+  {
+    "name": "nested_objects_and_arrays",
+    "input": "{\"z\":1,\"nested\":{\"b\":2,\"a\":3},\"items\":[{\"y\":true,\"x\":null},4]}",
+    "canonical": "{\"items\":[{\"x\":null,\"y\":true},4],\"nested\":{\"a\":3,\"b\":2},\"z\":1}",
+    "sha256": "f028c04782535feec396e21f3ccc771df4b06e5fc508688f7c93ec525e5b4952"
+  },
+  {
+    "name": "safe_integer_boundaries",
+    "input": "[0,1,-1,9007199254740991,-9007199254740991]",
+    "canonical": "[0,1,-1,9007199254740991,-9007199254740991]",
+    "sha256": "3fb2e7f7f27e956bb936d78c13514cd21af6c7b32d370de937ceafbd01005d88"
+  },
+  {
+    "name": "negative_zero_normalizes",
+    "input": "-0",
+    "canonical": "0",
+    "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+  },
+  {
+    "name": "integer_exponent_normalizes",
+    "input": "1e3",
+    "canonical": "1000",
+    "sha256": "40510175845988f13f6162ed8526f0b09f73384467fa855e1e79b44a56562a58"
+  },
+  {
+    "name": "decimal_integer_normalizes",
+    "input": "1.0",
+    "canonical": "1",
+    "sha256": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+  },
+  {
+    "name": "fractional_number_rejected",
+    "input": "1.5",
+    "canonical": null,
+    "sha256": null
+  },
+  {
+    "name": "fractional_exponent_rejected",
+    "input": "1e-7",
+    "canonical": null,
+    "sha256": null
+  },
+  {
+    "name": "unsafe_positive_integer_rejected",
+    "input": "9007199254740992",
+    "canonical": null,
+    "sha256": null
+  },
+  {
+    "name": "unsafe_negative_integer_rejected",
+    "input": "-9007199254740992",
+    "canonical": null,
+    "sha256": null
+  },
+  {
+    "name": "html_and_unicode_string_escaping",
+    "input": "\"<>&  \"",
+    "canonical": "\"<>&  \"",
+    "sha256": "6ad37447eb2c6b6d891b44e49745fc72185b1b49e2874e8afcd27cd24f151c25"
+  },
+  {
+    "name": "non_ascii_object_key_rejected",
+    "input": "{\"é\":1}",
+    "canonical": null,
+    "sha256": null
+  }
+]

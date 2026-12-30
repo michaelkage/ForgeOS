@@ -45,6 +45,7 @@ func run()error{
 	runtime,err:=agent.NewLinuxRuntime(linuxConfig);if err!=nil{return err}
 	if err:=runtime.Recover();err!=nil{return fmt.Errorf("fail-closed recovery of previous VMs: %w",err)}
 	server,err:=agent.NewServer(agent.Config{BearerToken:token,SigningKey:privateKey,StateDir:linuxConfig.StateDir,Runtime:runtime});if err!=nil{return err}
+	if err:=server.ReconcileRecoveredInstances();err!=nil{return fmt.Errorf("reconcile persisted host-agent records after VM recovery: %w",err)}
 	cert:=os.Getenv("HOST_AGENT_TLS_CERT");key:=os.Getenv("HOST_AGENT_TLS_KEY")
 	if cert==""||key==""{return errors.New("HOST_AGENT_TLS_CERT and HOST_AGENT_TLS_KEY are required")}
 	certData,err:=readRootOwned(cert,1<<20);if err!=nil{return err};keyData,err:=readRootOwned(key,1<<20);if err!=nil{return err};pair,err:=tls.X509KeyPair(certData,keyData);if err!=nil{return fmt.Errorf("load host-agent TLS identity: %w",err)}
@@ -64,10 +65,24 @@ func run()error{
 	go func(){errCh<-httpServer.ListenAndServeTLS("","")}()
 	select{
 	case <-ctx.Done():
-		shutdownCtx,cancel:=context.WithTimeout(context.Background(),15*time.Second);defer cancel()
-		_ = httpServer.Shutdown(shutdownCtx)
-		if schedulerDone!=nil{<-schedulerDone}
-		if err:=runtime.Recover();err!=nil{return fmt.Errorf("VM teardown during shutdown failed: %w",err)}
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		shutdownErr := httpServer.Shutdown(shutdownCtx)
+		cancel()
+		if shutdownErr != nil {
+			shutdownErr = fmt.Errorf("graceful host-agent HTTP shutdown failed: %w", shutdownErr)
+			if closeErr := httpServer.Close(); closeErr != nil {
+				shutdownErr = errors.Join(shutdownErr, fmt.Errorf("force-close host-agent HTTP server: %w", closeErr))
+			}
+		}
+		if schedulerDone != nil {
+			<-schedulerDone
+		}
+		if err := runtime.Recover(); err != nil {
+			return errors.Join(shutdownErr, fmt.Errorf("VM teardown during shutdown failed: %w", err))
+		}
+		if shutdownErr != nil {
+			return shutdownErr
+		}
 		return nil
 	case err:=<-errCh:
 		stop()
