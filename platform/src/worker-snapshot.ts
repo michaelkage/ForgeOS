@@ -40,7 +40,7 @@ export interface WorkerBuildSnapshot {
   };
   sourceInputs: PinnedWorkerSource[];
   validationReport: unknown;
-  configurationUpdatedAt: string | Date;
+  configurationUpdatedAt: string;
 }
 
 export function canonicalJson(value: unknown): string {
@@ -53,6 +53,8 @@ export function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
   if (typeof value === "object") {
     const record = value as Record<string, unknown>;
+    const prototype = Object.getPrototypeOf(record);
+    if (prototype !== Object.prototype && prototype !== null) throw new TypeError("Snapshot objects must be plain JSON objects");
     const keys = Object.keys(record).sort();
     if (keys.some(key => !/^[\x00-\x7f]*$/.test(key))) throw new TypeError("Snapshot object keys must be ASCII");
     return "{" + keys.map(key => JSON.stringify(key) + ":" + canonicalJson(record[key])).join(",") + "}";

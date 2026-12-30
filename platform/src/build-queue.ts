@@ -174,7 +174,7 @@ export async function registerBuildRoutes(app: FastifyInstance): Promise<void> {
           sourcePath: source.source_path, commitSha: source.verified_commit_sha
         })),
         validationReport: row.validation_report,
-        configurationUpdatedAt: row.updated_at
+        configurationUpdatedAt: new Date(row.updated_at).toISOString()
       };
       const fingerprint = createHash("sha256").update(canonicalJson(snapshot)).digest("hex");
       const inserted = await client.query(

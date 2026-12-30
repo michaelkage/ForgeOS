@@ -108,3 +108,8 @@ test("worker snapshot canonicalization matches shared cross-language fixtures", 
     }
   }
 });
+
+
+test("worker snapshot canonical JSON rejects non-JSON object instances", () => {
+  assert.throws(() => canonicalJson(new Date("2026-01-01T00:00:00.000Z")), TypeError);
+});

@@ -65,3 +65,8 @@ test("shared canonical JSON fixtures match the cross-language safe-integer contr
     }
   }
 });
+
+
+test("canonical JSON rejects non-JSON object instances", () => {
+  assert.throws(() => canonicalJson(new Date("2026-01-01T00:00:00.000Z")), TypeError);
+});
