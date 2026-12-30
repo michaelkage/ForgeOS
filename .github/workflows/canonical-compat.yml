@@ -23,6 +23,8 @@ permissions:
 jobs:
   compatibility:
     runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: postgres://forgeos:forgeos_test@127.0.0.1:5432/forgeos_test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
