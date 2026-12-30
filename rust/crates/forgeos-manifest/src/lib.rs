@@ -196,49 +196,6 @@ pub fn resolve_manifest_projects(files: &[ManifestFile], path: &str, base: &str,
     Ok(resolved)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn resolves_immutable_branch_and_annotated_tag() {
-        let refs = HashMap::from([("refs/heads/main".into(),"a".repeat(40)),("refs/tags/v1^{}".into(),"b".repeat(40))]);
-        assert_eq!(resolve_immutable_revision("main",&refs).unwrap(),"a".repeat(40));
-        assert_eq!(resolve_immutable_revision("v1",&refs).unwrap(),"b".repeat(40));
-    }
-    #[test]
-    fn resolves_projects_with_inherited_defaults() {
-        let xml = r#"<manifest><remote name="origin" fetch="https://github.com/LineageOS/"/><default remote="origin" revision="main"/><project name="android/frameworks/base"/></manifest>"#;
-        let file = ManifestFile { path:"default.xml".into(), content:xml.into(), sha256:String::new() };
-        let url = "https://github.com/LineageOS/android/frameworks/base";
-        let refs = HashMap::from([(url.into(),HashMap::from([("refs/heads/main".into(),"c".repeat(40))]))]);
-        let projects = resolve_manifest_projects(&[file],"default.xml","https://github.com/LineageOS/android",&refs).unwrap();
-        assert_eq!(projects[0].path,"android/frameworks/base");
-        assert_eq!(projects[0].revision,"c".repeat(40));
-    }
-    #[test]
-    fn rejects_traversal_and_bad_revisions() {
-        assert!(!safe_path("../outside"));
-        assert!(revision("main@{1}").is_err());
-        assert!(repository_url("https://github.com/","../../attacker","https://github.com/LineageOS/android").is_err());
-    }
-    #[test]
-    fn reads_include_graph_and_rejects_outside_allowlist() {
-        let dir=tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("snippets")).unwrap();
-        fs::write(dir.path().join("default.xml"),r#"<manifest><include name="snippets/lineage.xml"/></manifest>"#).unwrap();
-        fs::write(dir.path().join("snippets/lineage.xml"),"<manifest/>").unwrap();
-        assert_eq!(read_manifest_files(dir.path(),"default.xml").unwrap().len(),2);
-        assert!(read_manifest_files(dir.path(),"../outside.xml").is_err());
-    }
-    #[test]
-    fn detects_include_cycle() {
-        let dir=tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("snippets")).unwrap();
-        fs::write(dir.path().join("default.xml"),r#"<manifest><include name="snippets/crdroid.xml"/></manifest>"#).unwrap();
-        fs::write(dir.path().join("snippets/crdroid.xml"),r#"<manifest><include name="default.xml"/></manifest>"#).unwrap();
-        assert!(matches!(read_manifest_files(dir.path(),"default.xml"),Err(ManifestError::IncludeCycle(_))));
-    }
-}
 
 
 #[derive(Debug, Error)]
@@ -315,3 +272,49 @@ pub async fn fetch_remote_refs(repository: &str, revisions: &[String]) -> std::r
     }
     Ok(refs)
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn resolves_immutable_branch_and_annotated_tag() {
+        let refs = HashMap::from([("refs/heads/main".into(),"a".repeat(40)),("refs/tags/v1^{}".into(),"b".repeat(40))]);
+        assert_eq!(resolve_immutable_revision("main",&refs).unwrap(),"a".repeat(40));
+        assert_eq!(resolve_immutable_revision("v1",&refs).unwrap(),"b".repeat(40));
+    }
+    #[test]
+    fn resolves_projects_with_inherited_defaults() {
+        let xml = r#"<manifest><remote name="origin" fetch="https://github.com/LineageOS/"/><default remote="origin" revision="main"/><project name="android/frameworks/base"/></manifest>"#;
+        let file = ManifestFile { path:"default.xml".into(), content:xml.into(), sha256:String::new() };
+        let url = "https://github.com/LineageOS/android/frameworks/base";
+        let refs = HashMap::from([(url.into(),HashMap::from([("refs/heads/main".into(),"c".repeat(40))]))]);
+        let projects = resolve_manifest_projects(&[file],"default.xml","https://github.com/LineageOS/android",&refs).unwrap();
+        assert_eq!(projects[0].path,"android/frameworks/base");
+        assert_eq!(projects[0].revision,"c".repeat(40));
+    }
+    #[test]
+    fn rejects_traversal_and_bad_revisions() {
+        assert!(!safe_path("../outside"));
+        assert!(revision("main@{1}").is_err());
+        assert!(repository_url("https://github.com/","../../attacker","https://github.com/LineageOS/android").is_err());
+    }
+    #[test]
+    fn reads_include_graph_and_rejects_outside_allowlist() {
+        let dir=tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("snippets")).unwrap();
+        fs::write(dir.path().join("default.xml"),r#"<manifest><include name="snippets/lineage.xml"/></manifest>"#).unwrap();
+        fs::write(dir.path().join("snippets/lineage.xml"),"<manifest/>").unwrap();
+        assert_eq!(read_manifest_files(dir.path(),"default.xml").unwrap().len(),2);
+        assert!(read_manifest_files(dir.path(),"../outside.xml").is_err());
+    }
+    #[test]
+    fn detects_include_cycle() {
+        let dir=tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("snippets")).unwrap();
+        fs::write(dir.path().join("default.xml"),r#"<manifest><include name="snippets/crdroid.xml"/></manifest>"#).unwrap();
+        fs::write(dir.path().join("snippets/crdroid.xml"),r#"<manifest><include name="default.xml"/></manifest>"#).unwrap();
+        assert!(matches!(read_manifest_files(dir.path(),"default.xml"),Err(ManifestError::IncludeCycle(_))));
+    }
+}
+
